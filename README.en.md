@@ -1,0 +1,195 @@
+# distribuidora-mcp
+
+[Español](README.md) · **English**
+
+An [MCP](https://modelcontextprotocol.io) server for a **fictional food distributor** (*distribuidora*). It lets Claude (Claude Desktop and Claude Code) answer natural-language questions about stock, orders and sales, and adjust stock **only through a two-step confirmation** and only when writes are enabled.
+
+> All data is made up: generic unbranded products, imaginary shops, and randomly generated orders from a fixed seed. Tool names, parameters and messages are in Spanish because the fictional business is Argentine.
+
+## Tools
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `buscar_producto(texto)` | read | Search by name, SKU or category, ignoring accents and case. At most 20 results. |
+| `stock_producto(sku)` | read | Current stock, minimum stock, units committed to orders that have not shipped yet, and what is available. |
+| `pedidos_por_estado(estado, limite)` | read | Orders in a given status, newest first. `limite` between 1 and 100, default 20. |
+| `ventas_por_periodo(desde, hasta)` | read | Sales grouped by product between two dates (366 days max). |
+| `proponer_ajuste_stock(sku, cantidad, motivo)` | write, step 1 | Computes the change and returns a summary plus a token valid for 5 minutes. **Changes nothing.** |
+| `confirmar_cambio(token)` | write, step 2 | Applies the proposed adjustment and records it. Each token works once. |
+
+Order statuses are `pendiente` (pending), `confirmado` (confirmed), `en_preparacion` (being prepared), `enviado` (shipped), `entregado` (delivered) and `cancelado` (cancelled). Sales count every status except `pendiente` and `cancelado`.
+
+`cantidad` is a delta: `+200` records incoming goods and `-15` records a write-off. Zero is rejected, and so is any adjustment that would take stock below zero.
+
+## Security
+
+- **Read-only by default.** Writes are enabled only with `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactly that. Any other value, or the variable unset, keeps the server read-only, and both write tools refuse the call with a message explaining how to enable them.
+- **Two-step confirmation.**
+  - `proponer_ajuste_stock` does not touch the database: the proposal lives in memory, and the token is stored only as a SHA-256 hash.
+  - `confirmar_cambio` consumes the token before any other check, so a token that is expired, conflicting or already used never works again.
+  - If stock changed since the proposal, nothing is applied and you must propose again.
+  - The stock update and the `movimientos_stock` row are written in the same transaction.
+- **Every call is audited.** The `auditoria` table stores the tool, parameters, result, success flag and UTC timestamp. That includes failed calls: validation errors, read-only refusals, expired tokens, arguments of the wrong type and unknown tools. The token is never stored, neither in the parameters nor in the result.
+- **No free-form SQL.** Every query is fixed and parameterised, with a `LIMIT`. Read tools use an SQLite connection opened in `ro` mode with `PRAGMA query_only`, so they cannot write even by mistake.
+- **Input validation:** real `YYYY-MM-DD` dates, ordered periods, allowed statuses, SKU format, non-zero integer quantities, limits between 1 and 100, and `%` and `_` escaped in searches.
+
+**An honest limit:** an MCP server cannot prove that a human approved a change. The token guarantees that what gets confirmed is exactly what was proposed, and that it expires after 5 minutes. Human approval comes from three other places:
+
+- the client, since Claude Desktop and Claude Code ask for permission before running each tool;
+- the tool description, which tells the model to ask the user;
+- the `destructiveHint` annotation on `confirmar_cambio`.
+
+Do not grant "Allow always" on `confirmar_cambio` if you want to keep that control.
+
+## Installation (Windows, PowerShell)
+
+Requirements: Python 3.11 or newer and [uv](https://docs.astral.sh/uv/), which is recommended.
+
+```powershell
+git clone https://github.com/piterramon33/distribuidora-mcp.git
+```
+
+```powershell
+cd distribuidora-mcp
+```
+
+```powershell
+uv sync
+```
+
+```powershell
+uv run python scripts/crear_base_ejemplo.py
+```
+
+```powershell
+uv run pytest
+```
+
+The script creates `datos\distribuidora.db` with 60 products, 15 customers and 300 orders over the last 180 days. It accepts these options:
+
+- `--forzar`: rebuild the database if it already exists.
+- `--hasta 2026-06-30`: pin the date of the last order.
+- `--ruta`: write it somewhere else.
+
+<details>
+<summary>Without uv, using pip</summary>
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e . pytest
+python scripts\crear_base_ejemplo.py
+pytest
+```
+
+In the client configuration, use `C:\\path\\to\\distribuidora-mcp\\.venv\\Scripts\\python.exe` as `command` and `["-m", "distribuidora_mcp"]` as `args`.
+</details>
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DISTRIBUIDORA_DB` | `datos\distribuidora.db` inside the repo | Path to the SQLite database. |
+| `DISTRIBUIDORA_PERMITIR_ESCRITURA` | unset, meaning read-only | The exact value `si` enables stock adjustments. |
+
+## Register the server in Claude Desktop
+
+Open `claude_desktop_config.json`. There are two ways:
+
+- from Claude Desktop, under **Settings → Developer → Edit Config**;
+- with this command:
+
+```powershell
+notepad "$env:APPDATA\Claude\claude_desktop_config.json"
+```
+
+Add the server under `mcpServers`, replacing the path with your clone's. Backslashes must be doubled in JSON:
+
+```json
+{
+  "mcpServers": {
+    "distribuidora": {
+      "command": "uv",
+      "args": ["--directory", "C:\\path\\to\\distribuidora-mcp", "run", "distribuidora-mcp"],
+      "env": {
+        "DISTRIBUIDORA_PERMITIR_ESCRITURA": "no"
+      }
+    }
+  }
+}
+```
+
+Then quit Claude Desktop completely, including from the system tray icon, and open it again. A few notes:
+
+- **If Claude Desktop cannot find `uv`:** use the full path as `command`. You can get it with `(Get-Command uv).Source`.
+- **To enable writes:** change `"no"` to `"si"` and restart Claude Desktop.
+- **Server logs:** they are written to `%APPDATA%\Claude\logs\mcp-server-distribuidora.log`.
+
+## Register the server in Claude Code
+
+Read-only, available in the current project:
+
+```powershell
+claude mcp add distribuidora -- uv --directory C:\path\to\distribuidora-mcp run distribuidora-mcp
+```
+
+With writes enabled and available in all your projects (`--scope user`):
+
+```powershell
+claude mcp add distribuidora --scope user -e DISTRIBUIDORA_PERMITIR_ESCRITURA=si -- uv --directory C:\path\to\distribuidora-mcp run distribuidora-mcp
+```
+
+To check that it is registered, run this. Inside Claude Code, `/mcp` shows the connection status:
+
+```powershell
+claude mcp list
+```
+
+## 5 questions to try
+
+The server works in any language. These are the Spanish prompts with a translation:
+
+1. "¿Qué productos lácteos tenemos y cuáles están por debajo del stock mínimo?" (Which dairy products do we carry, and which are below minimum stock?)
+2. "¿Cuánto aceite de girasol queda disponible, descontando lo comprometido en pedidos?" (How much sunflower oil is available after subtracting what is committed to orders?)
+3. "Mostrame los 10 pedidos pendientes más recientes, con cliente y total." (Show the 10 most recent pending orders with customer and total.)
+4. "¿Cuáles fueron los 5 productos más vendidos el mes pasado y cuánto facturaron?" (What were last month's 5 best-selling products and how much revenue did they bring in?)
+5. "Entraron 200 paquetes de polenta con el remito 4512, cargalos al stock." (200 packs of polenta arrived on delivery note 4512, add them to stock.) This one needs writes enabled:
+   - Claude first proposes the adjustment and shows you the summary.
+   - It applies it only if you say yes.
+   - Asking the same thing in read-only mode shows the refusal.
+
+## Inspect the audit log
+
+```powershell
+uv run python -c "import sqlite3; c = sqlite3.connect('datos/distribuidora.db'); [print(*f, sep=' | ') for f in c.execute('SELECT fecha, herramienta, ok, parametros FROM auditoria ORDER BY id DESC LIMIT 20')]"
+```
+
+## Layout
+
+```
+distribuidora-mcp/
+├── src/distribuidora_mcp/
+│   ├── server.py         # MCPServer: registers the 6 tools and audits every call
+│   ├── consultas.py      # read tools (read-only connection)
+│   ├── cambios.py        # propose/confirm, in-memory tokens
+│   ├── validacion.py     # rules for every input
+│   ├── auditoria.py      # audit table; hides the token
+│   ├── db.py             # read and write connections
+│   ├── config.py         # environment variables
+│   ├── datos_ejemplo.py  # fake data generator
+│   └── schema.sql
+├── scripts/crear_base_ejemplo.py
+└── tests/                # pytest: every tool, token expiry, read-only mode and stdio
+```
+
+## Technical notes
+
+- **SDK:** built on the official MCP Python SDK, version 2.3 or newer. In version 1 the server class was called `FastMCP`; since version 2 it is `MCPServer` (`mcp.server.mcpserver`).
+- **Transport:** stdio. All logging goes to stderr, because stdout carries the protocol. A test launches the server as a subprocess, the same way Claude does, to check this.
+- **Tokens:** they live in memory, so pending tokens stop working if the server restarts. That is acceptable, since they expire after 5 minutes anyway.
+- **Extra guard against double application:** the `token_hash` column of `movimientos_stock` is `UNIQUE`, so the same token can never be applied twice.
+- **Amounts:** stored in cents (`INTEGER`) and shown in Argentine pesos.
+
+## License
+
+[MIT](LICENSE)

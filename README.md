@@ -1,0 +1,193 @@
+# distribuidora-mcp
+
+**Español** · [English](README.en.md)
+
+Servidor [MCP](https://modelcontextprotocol.io) para una **distribuidora de alimentos ficticia**. Le permite a Claude (Claude Desktop y Claude Code) consultar stock, pedidos y ventas en lenguaje natural, y ajustar stock **solo con doble confirmación** y solo si la escritura está habilitada.
+
+> Todos los datos son inventados: productos genéricos sin marcas, comercios imaginarios y pedidos generados al azar con semilla fija.
+
+## Qué puede hacer
+
+| Herramienta | Tipo | Qué hace |
+|---|---|---|
+| `buscar_producto(texto)` | lectura | Busca por nombre, SKU o categoría, sin importar acentos ni mayúsculas. Máximo 20 resultados. |
+| `stock_producto(sku)` | lectura | Stock actual, stock mínimo, lo comprometido en pedidos que todavía no salieron y lo disponible. |
+| `pedidos_por_estado(estado, limite)` | lectura | Pedidos de un estado, del más reciente al más antiguo. `limite` entre 1 y 100, por defecto 20. |
+| `ventas_por_periodo(desde, hasta)` | lectura | Ventas agrupadas por producto entre dos fechas (máximo 366 días). |
+| `proponer_ajuste_stock(sku, cantidad, motivo)` | escritura, paso 1 | Calcula el cambio y devuelve un resumen y un token válido por 5 minutos. **No modifica nada.** |
+| `confirmar_cambio(token)` | escritura, paso 2 | Aplica el ajuste propuesto y lo registra. El token sirve una sola vez. |
+
+Los estados de pedido son `pendiente`, `confirmado`, `en_preparacion`, `enviado`, `entregado` y `cancelado`. Para las ventas cuentan todos menos `pendiente` y `cancelado`.
+
+`cantidad` es una diferencia: `+200` registra un ingreso de mercadería y `-15` una baja. Se rechazan el 0 y cualquier ajuste que deje el stock por debajo de cero.
+
+## Seguridad
+
+- **Solo lectura por defecto.** La escritura se habilita únicamente con `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactamente así. Cualquier otro valor, o la variable sin definir, deja el servidor en solo lectura, y las dos herramientas de escritura rechazan la llamada con un mensaje que explica cómo habilitarla.
+- **Doble confirmación.**
+  - `proponer_ajuste_stock` no toca la base: la propuesta queda en memoria y el token se guarda solo como hash SHA-256.
+  - `confirmar_cambio` consume el token antes de verificar nada más, así que vencido, en conflicto o ya usado, el token no vuelve a servir.
+  - Si el stock cambió desde la propuesta, no se aplica nada y hay que proponer de nuevo.
+  - El cambio de stock y el registro en `movimientos_stock` se hacen en la misma transacción.
+- **Auditoría de cada llamada.** La tabla `auditoria` guarda herramienta, parámetros, resultado, si salió bien y fecha en UTC. Incluye las llamadas que fallan: validación, modo solo lectura, token vencido, argumentos de tipo incorrecto y herramientas inexistentes. El token nunca se guarda, ni en los parámetros ni en el resultado.
+- **Nada de SQL libre.** Todas las consultas son fijas y parametrizadas, con `LIMIT`. Las herramientas de lectura usan una conexión de SQLite abierta en modo `ro` y con `PRAGMA query_only`, así que no pueden escribir aunque quisieran.
+- **Validación de entradas:** fechas `AAAA-MM-DD` reales, períodos ordenados, estados permitidos, SKU con formato, cantidades enteras distintas de cero, límites entre 1 y 100, y `%` y `_` escapados en las búsquedas.
+
+**Límite honesto:** un servidor MCP no puede comprobar que un humano aprobó un cambio. El token garantiza que lo que se confirma es exactamente lo que se propuso y que vence a los 5 minutos. La aprobación humana la dan otras tres cosas:
+
+- el cliente, porque Claude Desktop y Claude Code piden permiso antes de ejecutar cada herramienta;
+- la descripción de la herramienta, que le indica al modelo que pregunte;
+- la anotación `destructiveHint` en `confirmar_cambio`.
+
+No aprueben `confirmar_cambio` de forma permanente ("Allow always") si quieren mantener ese control.
+
+## Instalación (Windows, PowerShell)
+
+Requisitos: Python 3.11 o superior y [uv](https://docs.astral.sh/uv/), que es lo recomendado.
+
+```powershell
+git clone https://github.com/piterramon33/distribuidora-mcp.git
+```
+
+```powershell
+cd distribuidora-mcp
+```
+
+```powershell
+uv sync
+```
+
+```powershell
+uv run python scripts/crear_base_ejemplo.py
+```
+
+```powershell
+uv run pytest
+```
+
+El script crea `datos\distribuidora.db` con 60 productos, 15 clientes y 300 pedidos de los últimos 180 días. Acepta estas opciones:
+
+- `--forzar`: recrea la base si ya existe.
+- `--hasta 2026-06-30`: fija la fecha del último pedido.
+- `--ruta`: la crea en otra ubicación.
+
+<details>
+<summary>Sin uv, con pip</summary>
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e . pytest
+python scripts\crear_base_ejemplo.py
+pytest
+```
+
+En la configuración de los clientes, usá entonces `C:\\ruta\\a\\distribuidora-mcp\\.venv\\Scripts\\python.exe` como `command` y `["-m", "distribuidora_mcp"]` como `args`.
+</details>
+
+### Variables de entorno
+
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `DISTRIBUIDORA_DB` | `datos\distribuidora.db` dentro del repo | Ruta de la base SQLite. |
+| `DISTRIBUIDORA_PERMITIR_ESCRITURA` | sin definir, o sea solo lectura | Con el valor exacto `si` se habilitan los ajustes de stock. |
+
+## Registrar el servidor en Claude Desktop
+
+Abrí el archivo `claude_desktop_config.json`. Hay dos formas:
+
+- desde Claude Desktop, en **Configuración → Desarrollador → Editar configuración**;
+- con este comando:
+
+```powershell
+notepad "$env:APPDATA\Claude\claude_desktop_config.json"
+```
+
+Agregá el servidor dentro de `mcpServers`, reemplazando la ruta por la de tu clon. En JSON las barras invertidas van dobles:
+
+```json
+{
+  "mcpServers": {
+    "distribuidora": {
+      "command": "uv",
+      "args": ["--directory", "C:\\ruta\\a\\distribuidora-mcp", "run", "distribuidora-mcp"],
+      "env": {
+        "DISTRIBUIDORA_PERMITIR_ESCRITURA": "no"
+      }
+    }
+  }
+}
+```
+
+Después cerrá Claude Desktop del todo, también desde el ícono de la bandeja del sistema, y volvé a abrirlo. Algunas notas:
+
+- **Si Claude Desktop no encuentra `uv`:** poné la ruta completa como `command`. La obtenés con `(Get-Command uv).Source`.
+- **Para habilitar la escritura:** cambiá `"no"` por `"si"` y reiniciá Claude Desktop.
+- **Logs del servidor:** quedan en `%APPDATA%\Claude\logs\mcp-server-distribuidora.log`.
+
+## Registrar el servidor en Claude Code
+
+Solo lectura, disponible en el proyecto actual:
+
+```powershell
+claude mcp add distribuidora -- uv --directory C:\ruta\a\distribuidora-mcp run distribuidora-mcp
+```
+
+Con escritura habilitada y disponible en todos tus proyectos (`--scope user`):
+
+```powershell
+claude mcp add distribuidora --scope user -e DISTRIBUIDORA_PERMITIR_ESCRITURA=si -- uv --directory C:\ruta\a\distribuidora-mcp run distribuidora-mcp
+```
+
+Para verificar que quedó registrado, corré esto. Dentro de Claude Code, `/mcp` muestra el estado de la conexión:
+
+```powershell
+claude mcp list
+```
+
+## 5 preguntas para probarlo
+
+1. "¿Qué productos lácteos tenemos y cuáles están por debajo del stock mínimo?"
+2. "¿Cuánto aceite de girasol queda disponible, descontando lo comprometido en pedidos?"
+3. "Mostrame los 10 pedidos pendientes más recientes, con cliente y total."
+4. "¿Cuáles fueron los 5 productos más vendidos el mes pasado y cuánto facturaron?"
+5. "Entraron 200 paquetes de polenta con el remito 4512, cargalos al stock." Esta necesita la escritura habilitada:
+   - Claude primero propone el ajuste y te muestra el resumen.
+   - Solo lo aplica si respondés que sí.
+   - Si en modo solo lectura hacés la misma pregunta, vas a ver el rechazo.
+
+## Revisar la auditoría
+
+```powershell
+uv run python -c "import sqlite3; c = sqlite3.connect('datos/distribuidora.db'); [print(*f, sep=' | ') for f in c.execute('SELECT fecha, herramienta, ok, parametros FROM auditoria ORDER BY id DESC LIMIT 20')]"
+```
+
+## Estructura
+
+```
+distribuidora-mcp/
+├── src/distribuidora_mcp/
+│   ├── server.py         # MCPServer: registra las 6 herramientas y audita cada llamada
+│   ├── consultas.py      # herramientas de lectura (conexión de solo lectura)
+│   ├── cambios.py        # proponer/confirmar, tokens en memoria
+│   ├── validacion.py     # reglas de todas las entradas
+│   ├── auditoria.py      # tabla auditoria; oculta el token
+│   ├── db.py             # conexiones de lectura y de escritura
+│   ├── config.py         # variables de entorno
+│   ├── datos_ejemplo.py  # generador de datos inventados
+│   └── schema.sql
+├── scripts/crear_base_ejemplo.py
+└── tests/                # pytest: cada herramienta, vencimiento del token, modo solo lectura y stdio
+```
+
+## Notas técnicas
+
+- **SDK:** usa el SDK oficial de MCP para Python, versión 2.3 o superior. En la versión 1 la clase del servidor se llamaba `FastMCP`; desde la 2 se llama `MCPServer` (`mcp.server.mcpserver`).
+- **Transporte:** stdio. Todo el logging va a stderr, porque stdout es el canal del protocolo. Un test levanta el servidor como subproceso, igual que lo hace Claude, para comprobarlo.
+- **Tokens:** viven en memoria, así que si el servidor se reinicia los tokens pendientes dejan de valer, cosa aceptable porque igual vencen en 5 minutos.
+- **Protección extra contra doble aplicación:** la columna `token_hash` de `movimientos_stock` es `UNIQUE`, así que el mismo token no puede aplicarse dos veces.
+- **Importes:** se guardan en centavos (`INTEGER`) y se muestran en pesos.
+
+## Licencia
+
+[MIT](LICENSE)
