@@ -123,7 +123,13 @@ Then quit Claude Desktop completely, including from the system tray icon, and op
 
 - **If Claude Desktop cannot find `uv`:** use the full path as `command`. You can get it with `(Get-Command uv).Source`.
 - **To enable writes:** change `"no"` to `"si"` and restart Claude Desktop.
-- **If you installed Claude Desktop from the Microsoft Store:** the file may live under `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\`. Opening it from the **Edit Config** menu saves you from guessing the path.
+- **If `%APPDATA%\Claude` is empty:** on some installs (the Microsoft Store one, for example), the file lives at `%LOCALAPPDATA%\Claude-Data\claude_<id>\claude_desktop_config.json`. The safest route is the **Edit Config** menu. Otherwise, this command finds it:
+
+  ```powershell
+  Get-ChildItem $env:APPDATA, $env:LOCALAPPDATA -Filter claude_desktop_config.json -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object FullName
+  ```
+
+- **Make a copy before editing it:** the file also stores the app's preferences.
 - **Logs:** Claude Desktop keeps MCP server logs (`mcp*.log` files) in the `logs` folder next to the config.
 
 ## Register the server in Claude Code
