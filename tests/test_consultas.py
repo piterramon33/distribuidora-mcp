@@ -171,6 +171,16 @@ def test_la_conexion_de_lectura_no_puede_escribir(ruta_db: Path) -> None:
             conexion.execute("UPDATE productos SET stock = 0")
 
 
+def test_ruta_con_espacios_y_caracteres_especiales(ruta_db: Path, tmp_path: Path) -> None:
+    # La conexión de lectura usa una URI file:...?mode=ro; tiene que funcionar
+    # con rutas típicas de Windows como "C:\Mis Documentos\Año 2026\...".
+    carpeta = tmp_path / "Mis Documentos" / "Año 2026 #1 & 50%"
+    carpeta.mkdir(parents=True)
+    destino = carpeta / "distribuidora.db"
+    destino.write_bytes(ruta_db.read_bytes())
+    assert Consultas(destino).stock_producto("ALM-001")["stock"] == 420
+
+
 def test_base_inexistente_da_un_mensaje_claro(tmp_path: Path) -> None:
     with pytest.raises(BaseNoEncontrada, match="crear_base_ejemplo"):
         Consultas(tmp_path / "no-existe.db").stock_producto("ALM-001")

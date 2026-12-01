@@ -14,7 +14,7 @@ An [MCP](https://modelcontextprotocol.io) server for a **fictional food distribu
 | `stock_producto(sku)` | read | Current stock, minimum stock, units committed to orders that have not shipped yet, and what is available. |
 | `pedidos_por_estado(estado, limite)` | read | Orders in a given status, newest first. `limite` between 1 and 100, default 20. |
 | `ventas_por_periodo(desde, hasta)` | read | Sales grouped by product between two dates (366 days max). |
-| `proponer_ajuste_stock(sku, cantidad, motivo)` | write, step 1 | Computes the change and returns a summary plus a token valid for 5 minutes. **Changes nothing.** |
+| `proponer_ajuste_stock(sku, cantidad, motivo)` | write, step 1 | Computes the change and returns a summary plus a token valid for 5 minutes. **Does not change stock or orders**: the only thing it writes is its audit row. |
 | `confirmar_cambio(token)` | write, step 2 | Applies the proposed adjustment and records it. Each token works once. |
 
 Order statuses are `pendiente` (pending), `confirmado` (confirmed), `en_preparacion` (being prepared), `enviado` (shipped), `entregado` (delivered) and `cancelado` (cancelled). Sales count every status except `pendiente` and `cancelado`.
@@ -25,7 +25,7 @@ Order statuses are `pendiente` (pending), `confirmado` (confirmed), `en_preparac
 
 - **Read-only by default.** Writes are enabled only with `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactly that. Any other value, or the variable unset, keeps the server read-only, and both write tools refuse the call with a message explaining how to enable them.
 - **Two-step confirmation.**
-  - `proponer_ajuste_stock` does not touch the database: the proposal lives in memory, and the token is stored only as a SHA-256 hash.
+  - `proponer_ajuste_stock` touches no business table: the proposal lives in memory, and the token is stored only as a SHA-256 hash. The only thing it leaves in the database is its audit row.
   - `confirmar_cambio` consumes the token before any other check, so a token that is expired, conflicting or already used never works again.
   - If stock changed since the proposal, nothing is applied and you must propose again.
   - The stock update and the `movimientos_stock` row are written in the same transaction.
@@ -123,7 +123,8 @@ Then quit Claude Desktop completely, including from the system tray icon, and op
 
 - **If Claude Desktop cannot find `uv`:** use the full path as `command`. You can get it with `(Get-Command uv).Source`.
 - **To enable writes:** change `"no"` to `"si"` and restart Claude Desktop.
-- **Server logs:** they are written to `%APPDATA%\Claude\logs\mcp-server-distribuidora.log`.
+- **If you installed Claude Desktop from the Microsoft Store:** the file may live under `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\`. Opening it from the **Edit Config** menu saves you from guessing the path.
+- **Logs:** Claude Desktop keeps MCP server logs (`mcp*.log` files) in the `logs` folder next to the config.
 
 ## Register the server in Claude Code
 
@@ -138,6 +139,8 @@ With writes enabled and available in all your projects (`--scope user`):
 ```powershell
 claude mcp add distribuidora --scope user -e DISTRIBUIDORA_PERMITIR_ESCRITURA=si -- uv --directory C:\path\to\distribuidora-mcp run distribuidora-mcp
 ```
+
+If the path contains spaces, quote it: `--directory "C:\My projects\distribuidora-mcp"`.
 
 To check that it is registered, run this. Inside Claude Code, `/mcp` shows the connection status:
 

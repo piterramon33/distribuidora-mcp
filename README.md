@@ -14,7 +14,7 @@ Servidor [MCP](https://modelcontextprotocol.io) para una **distribuidora de alim
 | `stock_producto(sku)` | lectura | Stock actual, stock mínimo, lo comprometido en pedidos que todavía no salieron y lo disponible. |
 | `pedidos_por_estado(estado, limite)` | lectura | Pedidos de un estado, del más reciente al más antiguo. `limite` entre 1 y 100, por defecto 20. |
 | `ventas_por_periodo(desde, hasta)` | lectura | Ventas agrupadas por producto entre dos fechas (máximo 366 días). |
-| `proponer_ajuste_stock(sku, cantidad, motivo)` | escritura, paso 1 | Calcula el cambio y devuelve un resumen y un token válido por 5 minutos. **No modifica nada.** |
+| `proponer_ajuste_stock(sku, cantidad, motivo)` | escritura, paso 1 | Calcula el cambio y devuelve un resumen y un token válido por 5 minutos. **No modifica stock ni pedidos**: lo único que escribe es su fila de auditoría. |
 | `confirmar_cambio(token)` | escritura, paso 2 | Aplica el ajuste propuesto y lo registra. El token sirve una sola vez. |
 
 Los estados de pedido son `pendiente`, `confirmado`, `en_preparacion`, `enviado`, `entregado` y `cancelado`. Para las ventas cuentan todos menos `pendiente` y `cancelado`.
@@ -25,7 +25,7 @@ Los estados de pedido son `pendiente`, `confirmado`, `en_preparacion`, `enviado`
 
 - **Solo lectura por defecto.** La escritura se habilita únicamente con `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactamente así. Cualquier otro valor, o la variable sin definir, deja el servidor en solo lectura, y las dos herramientas de escritura rechazan la llamada con un mensaje que explica cómo habilitarla.
 - **Doble confirmación.**
-  - `proponer_ajuste_stock` no toca la base: la propuesta queda en memoria y el token se guarda solo como hash SHA-256.
+  - `proponer_ajuste_stock` no toca ninguna tabla del negocio: la propuesta queda en memoria y el token se guarda solo como hash SHA-256. Lo único que deja en la base es su fila de auditoría.
   - `confirmar_cambio` consume el token antes de verificar nada más, así que vencido, en conflicto o ya usado, el token no vuelve a servir.
   - Si el stock cambió desde la propuesta, no se aplica nada y hay que proponer de nuevo.
   - El cambio de stock y el registro en `movimientos_stock` se hacen en la misma transacción.
@@ -123,7 +123,8 @@ Después cerrá Claude Desktop del todo, también desde el ícono de la bandeja 
 
 - **Si Claude Desktop no encuentra `uv`:** poné la ruta completa como `command`. La obtenés con `(Get-Command uv).Source`.
 - **Para habilitar la escritura:** cambiá `"no"` por `"si"` y reiniciá Claude Desktop.
-- **Logs del servidor:** quedan en `%APPDATA%\Claude\logs\mcp-server-distribuidora.log`.
+- **Si instalaste Claude Desktop desde Microsoft Store:** el archivo puede estar en `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\`. Abrirlo desde el menú **Editar configuración** evita adivinar la ruta.
+- **Logs:** Claude Desktop guarda los logs de los servidores MCP (archivos `mcp*.log`) en la carpeta `logs` junto a la configuración.
 
 ## Registrar el servidor en Claude Code
 
@@ -138,6 +139,8 @@ Con escritura habilitada y disponible en todos tus proyectos (`--scope user`):
 ```powershell
 claude mcp add distribuidora --scope user -e DISTRIBUIDORA_PERMITIR_ESCRITURA=si -- uv --directory C:\ruta\a\distribuidora-mcp run distribuidora-mcp
 ```
+
+Si la ruta tiene espacios, ponela entre comillas: `--directory "C:\Mis proyectos\distribuidora-mcp"`.
 
 Para verificar que quedó registrado, corré esto. Dentro de Claude Code, `/mcp` muestra el estado de la conexión:
 
