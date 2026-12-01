@@ -2,7 +2,8 @@
 
 Se registran las llamadas exitosas y las fallidas (validación, modo solo
 lectura, token vencido, herramienta inexistente, errores inesperados).
-El token de confirmación nunca se guarda: se reemplaza por una marca.
+El token de confirmación nunca se guarda, ni en los parámetros ni en el
+resultado: se reemplaza por una marca.
 """
 
 from __future__ import annotations
@@ -33,6 +34,18 @@ def ocultar_sensibles(parametros: Mapping[str, Any]) -> dict[str, Any]:
     return {k: (MARCA_OCULTO if k in CAMPOS_SENSIBLES else v) for k, v in parametros.items()}
 
 
+def ocultar_en_resultado(texto: str) -> str:
+    """Si el resultado es un objeto JSON, oculta sus campos sensibles
+    (proponer_ajuste_stock devuelve el token en su respuesta)."""
+    try:
+        datos = json.loads(texto)
+    except (ValueError, TypeError):
+        return texto
+    if not isinstance(datos, dict) or not CAMPOS_SENSIBLES & datos.keys():
+        return texto
+    return _a_json(ocultar_sensibles(datos))
+
+
 def _a_json(valor: Any) -> str:
     return json.dumps(valor, ensure_ascii=False, default=str, sort_keys=True)
 
@@ -55,8 +68,8 @@ class Auditoria:
         fila = (
             self._reloj().isoformat(timespec="seconds"),
             herramienta,
-            _a_json(ocultar_sensibles(parametros or {})),
-            _recortar(resultado),
+            _recortar(_a_json(ocultar_sensibles(parametros or {}))),
+            _recortar(ocultar_en_resultado(resultado)),
             1 if ok else 0,
         )
         try:

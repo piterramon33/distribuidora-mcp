@@ -38,6 +38,19 @@ def test_nunca_guarda_el_token(ruta_db: Path) -> None:
     assert fila["ok"] == 0
 
 
+def test_oculta_el_token_tambien_en_el_resultado(ruta_db: Path) -> None:
+    resultado = json.dumps({"token": "secreto-123456789012", "stock_resultante": 450})
+    Auditoria(ruta_db).registrar("proponer_ajuste_stock", {"sku": "ALM-001"}, resultado, ok=True)
+    [fila] = _filas(ruta_db)
+    assert "secreto" not in fila["resultado"]
+    assert json.loads(fila["resultado"]) == {"token": MARCA_OCULTO, "stock_resultante": 450}
+
+
+def test_resultado_que_no_es_json_queda_igual(ruta_db: Path) -> None:
+    Auditoria(ruta_db).registrar("stock_producto", {}, "ERROR NoEncontrado: no existe", ok=False)
+    assert _filas(ruta_db)[0]["resultado"] == "ERROR NoEncontrado: no existe"
+
+
 def test_recorta_resultados_largos(ruta_db: Path) -> None:
     Auditoria(ruta_db).registrar("buscar_producto", {"texto": "a"}, "x" * 10_000, ok=True)
     [fila] = _filas(ruta_db)
