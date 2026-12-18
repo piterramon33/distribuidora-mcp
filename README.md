@@ -1,5 +1,7 @@
 # distribuidora-mcp
 
+[![tests](https://github.com/piterramon33/distribuidora-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/piterramon33/distribuidora-mcp/actions/workflows/tests.yml)
+
 **Español** · [English](README.en.md)
 
 Servidor [MCP](https://modelcontextprotocol.io) para una **distribuidora de alimentos ficticia**. Le permite a Claude (Claude Desktop y Claude Code) consultar stock, pedidos y ventas en lenguaje natural, y ajustar stock **solo con doble confirmación** y solo si la escritura está habilitada.
