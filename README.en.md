@@ -1,5 +1,7 @@
 # distribuidora-mcp
 
+[![tests](https://github.com/piterramon33/distribuidora-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/piterramon33/distribuidora-mcp/actions/workflows/tests.yml)
+
 [Español](README.md) · **English**
 
 An [MCP](https://modelcontextprotocol.io) server for a **fictional food distributor** (*distribuidora*). It lets Claude (Claude Desktop and Claude Code) answer natural-language questions about stock, orders and sales, and adjust stock **only through a two-step confirmation** and only when writes are enabled.
