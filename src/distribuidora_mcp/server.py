@@ -6,9 +6,12 @@ Claude Desktop y Claude Code para servidores locales.
 
 Importante con stdio: stdout es el canal del protocolo. Nada de print();
 todo el logging va a stderr.
-"""
 
-from __future__ import annotations
+Sin `from __future__ import annotations` a propósito: el SDK lee las anotaciones
+de las herramientas para encontrar los parámetros `Resolve(...)`, y el resolver
+de `confirmar_cambio` es una función local de `crear_servidor`. Con anotaciones
+diferidas el SDK no podría resolver ese nombre.
+"""
 
 import logging
 import sys
@@ -16,10 +19,17 @@ from collections.abc import Callable
 from typing import Annotated, Any, TypeVar
 
 import anyio.to_thread
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import (
+    AcceptedElicitation,
+    Context,
+    Elicit,
+    ElicitationResult,
+    MCPServer,
+    Resolve,
+)
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import Field
+from mcp.types import CallToolResult, InputRequiredResult, TextContent, ToolAnnotations
+from pydantic import BaseModel, Field
 
 from distribuidora_mcp import validacion as v
 from distribuidora_mcp.auditoria import Auditoria, Reloj, ahora_utc
@@ -40,6 +50,40 @@ CONFIRMACION = ToolAnnotations(read_only_hint=False, destructive_hint=True, idem
                                open_world_hint=False)
 
 
+MENSAJE_RECHAZO = (
+    "El usuario no aprobó el ajuste en el cuadro de confirmación. No se aplicó nada y el token "
+    "quedó anulado. No lo vuelvas a intentar salvo que el usuario lo pida."
+)
+SIN_ELICITATION = "cliente_sin_elicitation"
+
+
+class Aprobacion(BaseModel):
+    """Lo que el usuario contesta en el cuadro de confirmación (elicitation)."""
+
+    aplicar: bool = Field(default=False, title="Aplicar el ajuste",
+                          description="Marcá la casilla para aplicar este cambio de stock.")
+
+
+def cliente_soporta_elicitation(ctx: Context) -> bool:
+    """Si el cliente declaró la capacidad de elicitation en modo formulario.
+
+    Un `elicitation: {}` sin modos (la forma de las versiones anteriores del
+    protocolo) también cuenta como formulario.
+    """
+    capacidades = ctx.client_capabilities
+    elicitation = capacidades.elicitation if capacidades is not None else None
+    return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
+
+
+def _puede_aplicarse(respuesta: ElicitationResult[Aprobacion]) -> bool:
+    """Aceptado con la casilla marcada, o cliente sin elicitation (flujo con token)."""
+    if not isinstance(respuesta, AcceptedElicitation):
+        return False  # rechazado o cancelado
+    if respuesta.data == SIN_ELICITATION:
+        return True
+    return isinstance(respuesta.data, Aprobacion) and respuesta.data.aplicar
+
+
 def _instrucciones(escritura: bool) -> str:
     modo = ("ESCRITURA HABILITADA: se pueden ajustar stocks con doble confirmación."
             if escritura else
@@ -49,7 +93,8 @@ def _instrucciones(escritura: bool) -> str:
         f"{modo} "
         "Para modificar stock: primero proponer_ajuste_stock, mostrale el resumen al usuario, "
         "y llamá a confirmar_cambio solo si el usuario lo aprueba de forma explícita en su mensaje. "
-        "Nunca confirmes por tu cuenta. Importes en pesos argentinos; fechas AAAA-MM-DD."
+        "Si el cliente lo soporta, confirmar_cambio además le muestra al usuario un cuadro de "
+        "confirmación. Nunca confirmes por tu cuenta. Importes en pesos argentinos; fechas AAAA-MM-DD."
     )
 
 
@@ -82,6 +127,8 @@ class ServidorAuditado(MCPServer):
 
 
 def _texto(resultado: Any) -> str:
+    if isinstance(resultado, InputRequiredResult):
+        return "PENDIENTE: esperando la respuesta del usuario en el cuadro de confirmación"
     if isinstance(resultado, CallToolResult):
         return "\n".join(c.text for c in resultado.content if isinstance(c, TextContent))
     return str(resultado)
@@ -153,12 +200,36 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
         llamar a confirmar_cambio."""
         return _ejecutar(cambios.proponer_ajuste_stock, sku, cantidad, motivo)
 
+    def pedir_aprobacion(token: str, ctx: Context):
+        """Resolver de `confirmar_cambio`: corre antes de la herramienta.
+
+        Valida el token sin consumirlo y, si el cliente soporta elicitation, le
+        pide la aprobación al usuario con el resumen del cambio. Si no la soporta,
+        devuelve un marcador y se sigue con el flujo de siempre (token + permiso
+        del cliente). Puede correr más de una vez por llamada (en el protocolo
+        2026-07-28 la elicitation va en varias rondas), por eso no consume nada.
+        """
+        propuesta = _ejecutar(cambios.ver_propuesta, token)
+        if not cliente_soporta_elicitation(ctx):
+            return SIN_ELICITATION
+        return Elicit(
+            f"¿Aplicar este ajuste de stock?\n\n{propuesta.resumen()}\n\n"
+            "Si no lo aprobás, no se modifica nada.",
+            Aprobacion,
+        )
+
     @servidor.tool(title="Confirmar cambio", annotations=CONFIRMACION)
     def confirmar_cambio(
         token: Annotated[str, Field(description="El token exacto que devolvió proponer_ajuste_stock.")],
+        aprobacion: Annotated[ElicitationResult[Aprobacion], Resolve(pedir_aprobacion)],
     ) -> dict[str, Any]:
         """Paso 2 de 2. Aplica el ajuste propuesto y lo registra. Usalo SOLO si el usuario aprobó el
-        resumen de forma explícita en la conversación. El token sirve una sola vez."""
+        resumen de forma explícita en la conversación. Si el cliente lo soporta, el servidor además le
+        muestra al usuario un cuadro de confirmación y solo aplica el cambio si lo acepta. El token
+        sirve una sola vez."""
+        if not _puede_aplicarse(aprobacion):
+            cambios.descartar(token)
+            raise ToolError(MENSAJE_RECHAZO)
         return _ejecutar(cambios.confirmar_cambio, token)
 
     return servidor

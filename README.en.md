@@ -17,7 +17,7 @@ An [MCP](https://modelcontextprotocol.io) server for a **fictional food distribu
 | `pedidos_por_estado(estado, limite)` | read | Orders in a given status, newest first. `limite` between 1 and 100, default 20. |
 | `ventas_por_periodo(desde, hasta)` | read | Sales grouped by product between two dates (366 days max). |
 | `proponer_ajuste_stock(sku, cantidad, motivo)` | write, step 1 | Computes the change and returns a summary plus a token valid for 5 minutes. **Does not change stock or orders**: the only thing it writes is its audit row. |
-| `confirmar_cambio(token)` | write, step 2 | Applies the proposed adjustment and records it. Each token works once. |
+| `confirmar_cambio(token)` | write, step 2 | Applies the proposed adjustment and records it. If the client supports it, the user sees a confirmation dialog first. Each token works once. |
 
 Order statuses are `pendiente` (pending), `confirmado` (confirmed), `en_preparacion` (being prepared), `enviado` (shipped), `entregado` (delivered) and `cancelado` (cancelled). Sales count every status except `pendiente` and `cancelado`.
 
@@ -28,14 +28,15 @@ Order statuses are `pendiente` (pending), `confirmado` (confirmed), `en_preparac
 - **Read-only by default.** Writes are enabled only with `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactly that. Any other value, or the variable unset, keeps the server read-only, and both write tools refuse the call with a message explaining how to enable them.
 - **Two-step confirmation.**
   - `proponer_ajuste_stock` touches no business table: the proposal lives in memory, and the token is stored only as a SHA-256 hash. The only thing it leaves in the database is its audit row.
-  - `confirmar_cambio` consumes the token before any other check, so a token that is expired, conflicting or already used never works again.
+  - If the client supports [elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation), `confirmar_cambio` asks the user for approval in a dialog that shows the summary. If the person declines, cancels or leaves the box unticked, nothing is applied and the token is voided.
+  - Each token is good for one attempt: applied, declined, expired or conflicting, it never works again.
   - If stock changed since the proposal, nothing is applied and you must propose again.
   - The stock update and the `movimientos_stock` row are written in the same transaction.
 - **Every call is audited.** The `auditoria` table stores the tool, parameters, result, success flag and UTC timestamp. That includes failed calls: validation errors, read-only refusals, expired tokens, arguments of the wrong type and unknown tools. The token is never stored, neither in the parameters nor in the result.
 - **No free-form SQL.** Every query is fixed and parameterised, with a `LIMIT`. Read tools use an SQLite connection opened in `ro` mode with `PRAGMA query_only`, so they cannot write even by mistake.
 - **Input validation:** real `YYYY-MM-DD` dates, ordered periods, allowed statuses, SKU format, non-zero integer quantities, limits between 1 and 100, and `%` and `_` escaped in searches.
 
-**An honest limit:** an MCP server cannot prove that a human approved a change. The token guarantees that what gets confirmed is exactly what was proposed, and that it expires after 5 minutes. Human approval comes from three other places:
+**An honest limit:** an MCP server cannot prove that a human approved a change. The token guarantees that what gets confirmed is exactly what was proposed, and that it expires after 5 minutes. The confirmation dialog takes the model out of the loop, but the client is what shows and answers it: one that answers on its own would bypass it. If the client does not support elicitation, human approval depends on three other things:
 
 - the client, since Claude Desktop and Claude Code ask for permission before running each tool;
 - the tool description, which tells the model to ask the user;
@@ -166,7 +167,7 @@ The server works in any language. These are the Spanish prompts with a translati
 4. "¿Cuáles fueron los 5 productos más vendidos el mes pasado y cuánto facturaron?" (What were last month's 5 best-selling products and how much revenue did they bring in?)
 5. "Entraron 200 paquetes de polenta con el remito 4512, cargalos al stock." (200 packs of polenta arrived on delivery note 4512, add them to stock.) This one needs writes enabled:
    - Claude first proposes the adjustment and shows you the summary.
-   - It applies it only if you say yes.
+   - It applies it only if you say yes. If your client supports elicitation, you also see the confirmation dialog.
    - Asking the same thing in read-only mode shows the refusal.
 
 ## Inspect the audit log
@@ -190,7 +191,7 @@ distribuidora-mcp/
 │   ├── datos_ejemplo.py  # fake data generator
 │   └── schema.sql
 ├── scripts/crear_base_ejemplo.py
-└── tests/                # pytest: every tool, token expiry, read-only mode and stdio
+└── tests/                # pytest: every tool, token expiry, elicitation, read-only mode and stdio
 ```
 
 ## Technical notes
@@ -198,6 +199,7 @@ distribuidora-mcp/
 - **SDK:** built on the official MCP Python SDK, version 2.3 or newer. In version 1 the server class was called `FastMCP`; since version 2 it is `MCPServer` (`mcp.server.mcpserver`).
 - **Transport:** stdio. All logging goes to stderr, because stdout carries the protocol. A test launches the server as a subprocess, the same way Claude does, to check this.
 - **Tokens:** they live in memory, so pending tokens stop working if the server restarts. That is acceptable, since they expire after 5 minutes anyway.
+- **Elicitation:** requested through the SDK's `Resolve(...)`, which works with both earlier protocol versions and 2026-07-28. The tests cover both. In the newer version the confirmation takes two rounds, so it leaves two rows in `auditoria`: one `PENDIENTE` (pending) and the outcome.
 - **Extra guard against double application:** the `token_hash` column of `movimientos_stock` is `UNIQUE`, so the same token can never be applied twice.
 - **Amounts:** stored in cents (`INTEGER`) and shown in Argentine pesos.
 

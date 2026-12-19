@@ -6,11 +6,13 @@
 2. `confirmar_cambio` consume el token (una sola vez) y aplica el cambio en una
    transacción que también registra el movimiento.
 
-Límite de diseño: el servidor no puede comprobar que un humano aprobó. El token
-garantiza que lo que se confirma es exactamente lo que se propuso y que vence a
-los 5 minutos; la aprobación humana la da el cliente MCP (Claude pide permiso
-antes de ejecutar cada herramienta) y la descripción de la herramienta le indica
-al modelo que pregunte al usuario.
+Límite de diseño: el token garantiza que lo que se confirma es exactamente lo que
+se propuso y que vence a los 5 minutos, pero no prueba que un humano aprobó. Si el
+cliente soporta elicitation, el servidor le pide la aprobación directamente al
+usuario con un cuadro de confirmación (ver `server.py`). Si no la soporta, la
+aprobación la dan el cliente MCP (Claude pide permiso antes de ejecutar cada
+herramienta) y la descripción de la herramienta, que le indica al modelo que
+pregunte.
 """
 
 from __future__ import annotations
@@ -128,6 +130,30 @@ class Cambios:
                 "Mostrale el resumen al usuario y llamá a confirmar_cambio con este token solo si "
                 "lo aprueba explícitamente. Si no lo aprueba, no hagas nada: el token vence solo."),
         }
+
+    # ------------------------------------------------- consultar y descartar
+    def ver_propuesta(self, token: Any) -> Propuesta:
+        """Devuelve la propuesta de un token SIN consumirlo.
+
+        La usa el cuadro de confirmación (elicitation) para mostrarle al usuario
+        qué va a aprobar. Un token vencido se descarta acá mismo.
+        """
+        self._exigir_escritura()
+        clave = hash_token(v.token(token))
+        with self._candado:
+            propuesta = self._pendientes.get(clave)
+            if propuesta is not None and self._reloj() >= propuesta.vence:
+                del self._pendientes[clave]
+                raise ErrorToken("El token venció (dura 5 minutos). No se aplicó nada; proponé el ajuste de nuevo.")
+        if propuesta is None:
+            raise ErrorToken("Token inexistente o ya usado. Proponé el ajuste de nuevo con proponer_ajuste_stock.")
+        return propuesta
+
+    def descartar(self, token: Any) -> bool:
+        """Anula un token pendiente (por ejemplo, si el usuario rechazó el cambio)."""
+        clave = hash_token(v.token(token))
+        with self._candado:
+            return self._pendientes.pop(clave, None) is not None
 
     # --------------------------------------------------------------- confirmar
     def confirmar_cambio(self, token: Any) -> dict[str, Any]:

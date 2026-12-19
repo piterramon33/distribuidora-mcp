@@ -17,7 +17,7 @@ Servidor [MCP](https://modelcontextprotocol.io) para una **distribuidora de alim
 | `pedidos_por_estado(estado, limite)` | lectura | Pedidos de un estado, del más reciente al más antiguo. `limite` entre 1 y 100, por defecto 20. |
 | `ventas_por_periodo(desde, hasta)` | lectura | Ventas agrupadas por producto entre dos fechas (máximo 366 días). |
 | `proponer_ajuste_stock(sku, cantidad, motivo)` | escritura, paso 1 | Calcula el cambio y devuelve un resumen y un token válido por 5 minutos. **No modifica stock ni pedidos**: lo único que escribe es su fila de auditoría. |
-| `confirmar_cambio(token)` | escritura, paso 2 | Aplica el ajuste propuesto y lo registra. El token sirve una sola vez. |
+| `confirmar_cambio(token)` | escritura, paso 2 | Aplica el ajuste propuesto y lo registra. Si el cliente lo soporta, antes le muestra al usuario un cuadro de confirmación. El token sirve una sola vez. |
 
 Los estados de pedido son `pendiente`, `confirmado`, `en_preparacion`, `enviado`, `entregado` y `cancelado`. Para las ventas cuentan todos menos `pendiente` y `cancelado`.
 
@@ -28,14 +28,15 @@ Los estados de pedido son `pendiente`, `confirmado`, `en_preparacion`, `enviado`
 - **Solo lectura por defecto.** La escritura se habilita únicamente con `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactamente así. Cualquier otro valor, o la variable sin definir, deja el servidor en solo lectura, y las dos herramientas de escritura rechazan la llamada con un mensaje que explica cómo habilitarla.
 - **Doble confirmación.**
   - `proponer_ajuste_stock` no toca ninguna tabla del negocio: la propuesta queda en memoria y el token se guarda solo como hash SHA-256. Lo único que deja en la base es su fila de auditoría.
-  - `confirmar_cambio` consume el token antes de verificar nada más, así que vencido, en conflicto o ya usado, el token no vuelve a servir.
+  - Si el cliente soporta [elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation), `confirmar_cambio` le pide la aprobación al usuario con un cuadro que muestra el resumen. Si la persona rechaza, cancela o no marca la casilla, no se aplica nada y el token se anula.
+  - Cada token sirve para un solo intento: aplicado, rechazado, vencido o en conflicto, no vuelve a servir.
   - Si el stock cambió desde la propuesta, no se aplica nada y hay que proponer de nuevo.
   - El cambio de stock y el registro en `movimientos_stock` se hacen en la misma transacción.
 - **Auditoría de cada llamada.** La tabla `auditoria` guarda herramienta, parámetros, resultado, si salió bien y fecha en UTC. Incluye las llamadas que fallan: validación, modo solo lectura, token vencido, argumentos de tipo incorrecto y herramientas inexistentes. El token nunca se guarda, ni en los parámetros ni en el resultado.
 - **Nada de SQL libre.** Todas las consultas son fijas y parametrizadas, con `LIMIT`. Las herramientas de lectura usan una conexión de SQLite abierta en modo `ro` y con `PRAGMA query_only`, así que no pueden escribir aunque quisieran.
 - **Validación de entradas:** fechas `AAAA-MM-DD` reales, períodos ordenados, estados permitidos, SKU con formato, cantidades enteras distintas de cero, límites entre 1 y 100, y `%` y `_` escapados en las búsquedas.
 
-**Límite honesto:** un servidor MCP no puede comprobar que un humano aprobó un cambio. El token garantiza que lo que se confirma es exactamente lo que se propuso y que vence a los 5 minutos. La aprobación humana la dan otras tres cosas:
+**Límite honesto:** un servidor MCP no puede comprobar que un humano aprobó un cambio. El token garantiza que lo que se confirma es exactamente lo que se propuso y que vence a los 5 minutos. El cuadro de confirmación saca al modelo del medio, pero lo muestra y lo contesta el cliente: uno que responda solo lo saltearía. Si el cliente no soporta elicitation, la aprobación humana depende de otras tres cosas:
 
 - el cliente, porque Claude Desktop y Claude Code piden permiso antes de ejecutar cada herramienta;
 - la descripción de la herramienta, que le indica al modelo que pregunte;
@@ -164,7 +165,7 @@ claude mcp list
 4. "¿Cuáles fueron los 5 productos más vendidos el mes pasado y cuánto facturaron?"
 5. "Entraron 200 paquetes de polenta con el remito 4512, cargalos al stock." Esta necesita la escritura habilitada:
    - Claude primero propone el ajuste y te muestra el resumen.
-   - Solo lo aplica si respondés que sí.
+   - Solo lo aplica si respondés que sí. Si tu cliente soporta elicitation, además vas a ver el cuadro de confirmación.
    - Si en modo solo lectura hacés la misma pregunta, vas a ver el rechazo.
 
 ## Revisar la auditoría
@@ -188,7 +189,7 @@ distribuidora-mcp/
 │   ├── datos_ejemplo.py  # generador de datos inventados
 │   └── schema.sql
 ├── scripts/crear_base_ejemplo.py
-└── tests/                # pytest: cada herramienta, vencimiento del token, modo solo lectura y stdio
+└── tests/                # pytest: cada herramienta, vencimiento del token, elicitation, modo solo lectura y stdio
 ```
 
 ## Notas técnicas
@@ -196,6 +197,7 @@ distribuidora-mcp/
 - **SDK:** usa el SDK oficial de MCP para Python, versión 2.3 o superior. En la versión 1 la clase del servidor se llamaba `FastMCP`; desde la 2 se llama `MCPServer` (`mcp.server.mcpserver`).
 - **Transporte:** stdio. Todo el logging va a stderr, porque stdout es el canal del protocolo. Un test levanta el servidor como subproceso, igual que lo hace Claude, para comprobarlo.
 - **Tokens:** viven en memoria, así que si el servidor se reinicia los tokens pendientes dejan de valer, cosa aceptable porque igual vencen en 5 minutos.
+- **Elicitation:** se pide con un `Resolve(...)` del SDK, que funciona tanto con las versiones anteriores del protocolo como con la 2026-07-28. Los tests cubren las dos. En la versión nueva la confirmación va en dos rondas, así que deja dos filas en `auditoria`: una `PENDIENTE` y la del resultado.
 - **Protección extra contra doble aplicación:** la columna `token_hash` de `movimientos_stock` es `UNIQUE`, así que el mismo token no puede aplicarse dos veces.
 - **Importes:** se guardan en centavos (`INTEGER`) y se muestran en pesos.
 
