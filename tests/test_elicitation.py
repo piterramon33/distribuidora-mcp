@@ -1,0 +1,159 @@
+"""Cuadro de confirmación (elicitation) de `confirmar_cambio`.
+
+Cada caso corre con las dos formas de negociar el protocolo: "legacy" (el
+servidor le pregunta al cliente en medio de la llamada) y "auto" (versión nueva:
+la pregunta va en la respuesta y el cliente reintenta con lo que contestó el
+usuario). Los clientes sin elicitation están cubiertos en `test_servidor.py`.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import anyio
+import pytest
+from mcp import Client
+from mcp.types import CallToolResult, ElicitResult
+
+from distribuidora_mcp.config import Config
+from distribuidora_mcp.server import ServidorAuditado, crear_servidor
+from tests.test_cambios import RelojFalso
+from tests.test_servidor import auditoria, datos, error, stock
+
+SKU = "CON-001"  # stock inicial: 880
+
+
+class Usuario:
+    """Simula a la persona frente al cuadro de confirmación."""
+
+    def __init__(self, accion: str, contenido: dict[str, Any] | None = None, al_preguntar=None) -> None:
+        self.accion = accion
+        self.contenido = contenido
+        self.al_preguntar = al_preguntar
+        self.preguntas: list[str] = []
+
+    async def __call__(self, contexto: Any, parametros: Any) -> ElicitResult:
+        self.preguntas.append(parametros.message)
+        if self.al_preguntar is not None:
+            self.al_preguntar()
+        return ElicitResult(action=self.accion, content=self.contenido)
+
+
+@pytest.fixture(params=["legacy", "auto"])
+def modo(request: pytest.FixtureRequest) -> str:
+    return request.param
+
+
+@pytest.fixture
+def reloj() -> RelojFalso:
+    return RelojFalso()
+
+
+@pytest.fixture
+def servidor(ruta_db: Path, reloj: RelojFalso) -> ServidorAuditado:
+    return crear_servidor(Config(ruta_db=ruta_db, escritura_habilitada=True), reloj=reloj)
+
+
+def llamar(servidor: ServidorAuditado, modo: str, usuario: Usuario, herramienta: str, **argumentos: Any) -> CallToolResult:
+    async def _llamar() -> CallToolResult:
+        async with Client(servidor, mode=modo, elicitation_callback=usuario) as cliente:
+            return await cliente.call_tool(herramienta, argumentos)
+    return anyio.run(_llamar)
+
+
+def proponer(servidor: ServidorAuditado, modo: str, usuario: Usuario) -> str:
+    propuesta = datos(llamar(servidor, modo, usuario, "proponer_ajuste_stock",
+                             sku=SKU, cantidad=20, motivo="Ingreso remito 4512"))
+    assert usuario.preguntas == []  # proponer no pregunta nada
+    return propuesta["token"]
+
+
+def test_aceptar_aplica_el_cambio(servidor: ServidorAuditado, modo: str, ruta_db: Path) -> None:
+    usuario = Usuario("accept", {"aplicar": True})
+    token = proponer(servidor, modo, usuario)
+    resultado = datos(llamar(servidor, modo, usuario, "confirmar_cambio", token=token))
+
+    assert resultado["stock_nuevo"] == 900
+    assert stock(ruta_db, SKU) == 900
+    # Se pregunta una sola vez, y la persona ve exactamente lo que aprueba.
+    [pregunta] = usuario.preguntas
+    assert "880 → 900" in pregunta
+    assert "Ingreso remito 4512" in pregunta
+    assert token not in pregunta
+
+
+@pytest.mark.parametrize("accion, contenido", [
+    ("decline", None),
+    ("cancel", None),
+    ("accept", {"aplicar": False}),
+    ("accept", {}),  # aceptó el formulario sin marcar la casilla
+])
+def test_sin_aprobacion_no_se_aplica_y_el_token_se_anula(
+    servidor: ServidorAuditado, modo: str, ruta_db: Path, accion: str, contenido: dict[str, Any] | None,
+) -> None:
+    usuario = Usuario(accion, contenido)
+    token = proponer(servidor, modo, usuario)
+    assert "no aprobó" in error(llamar(servidor, modo, usuario, "confirmar_cambio", token=token))
+    assert stock(ruta_db, SKU) == 880
+
+    # Aunque después aceptara, ese token ya no sirve.
+    insistente = Usuario("accept", {"aplicar": True})
+    assert "ya usado" in error(llamar(servidor, modo, insistente, "confirmar_cambio", token=token))
+    assert insistente.preguntas == []
+    assert stock(ruta_db, SKU) == 880
+
+
+def test_si_vence_mientras_el_cuadro_esta_abierto_no_se_aplica(
+    servidor: ServidorAuditado, modo: str, ruta_db: Path, reloj: RelojFalso,
+) -> None:
+    usuario = Usuario("accept", {"aplicar": True}, al_preguntar=lambda: reloj.avanzar(301))
+    token = proponer(servidor, modo, usuario)
+    assert "venció" in error(llamar(servidor, modo, usuario, "confirmar_cambio", token=token))
+    assert stock(ruta_db, SKU) == 880
+
+
+def test_token_invalido_no_llega_a_preguntar(servidor: ServidorAuditado, modo: str) -> None:
+    usuario = Usuario("accept", {"aplicar": True})
+    assert "inexistente" in error(llamar(servidor, modo, usuario, "confirmar_cambio", token="x" * 32))
+    assert usuario.preguntas == []
+
+
+def test_solo_lectura_no_llega_a_preguntar(modo: str, ruta_db: Path) -> None:
+    usuario = Usuario("accept", {"aplicar": True})
+    solo_lectura = crear_servidor(Config(ruta_db=ruta_db))
+    assert "solo lectura" in error(llamar(solo_lectura, modo, usuario, "confirmar_cambio", token="x" * 32))
+    assert usuario.preguntas == []
+
+
+def test_el_rechazo_queda_auditado_sin_el_token(servidor: ServidorAuditado, modo: str, ruta_db: Path) -> None:
+    usuario = Usuario("decline")
+    token = proponer(servidor, modo, usuario)
+    llamar(servidor, modo, usuario, "confirmar_cambio", token=token)
+
+    filas = auditoria(ruta_db)
+    assert (filas[-1]["herramienta"], filas[-1]["ok"]) == ("confirmar_cambio", 0)
+    assert "no aprobó" in filas[-1]["resultado"]
+    # En el protocolo nuevo la confirmación va en dos rondas, y se auditan las dos.
+    pendientes = [f for f in filas if f["resultado"].startswith("PENDIENTE")]
+    assert len(pendientes) == (1 if modo == "auto" else 0)
+    assert not any(token in (f["parametros"] + f["resultado"]) for f in filas)
+
+
+def test_el_modelo_no_ve_ni_puede_completar_la_aprobacion(
+    servidor: ServidorAuditado, modo: str, ruta_db: Path,
+) -> None:
+    """`aprobacion` la completa el servidor: no figura en el esquema de la
+    herramienta y, si el modelo la manda igual, no reemplaza a la persona."""
+    async def _esquema() -> dict[str, Any]:
+        async with Client(servidor, mode=modo) as cliente:
+            herramientas = {h.name: h for h in (await cliente.list_tools()).tools}
+            return herramientas["confirmar_cambio"].input_schema
+    assert set(anyio.run(_esquema)["properties"]) == {"token"}
+
+    usuario = Usuario("decline")
+    token = proponer(servidor, modo, usuario)
+    respuesta = llamar(servidor, modo, usuario, "confirmar_cambio", token=token,
+                       aprobacion={"action": "accept", "data": {"aplicar": True}})
+    assert respuesta.is_error
+    assert stock(ruta_db, SKU) == 880
