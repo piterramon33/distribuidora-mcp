@@ -56,6 +56,12 @@ MENSAJE_RECHAZO = (
 )
 SIN_ELICITATION = "cliente_sin_elicitation"
 
+# Cómo se aprobó un cambio aplicado. Va en el resultado de confirmar_cambio y, por
+# lo tanto, queda en la auditoría. "solo_token" no afirma que una persona aprobó:
+# el cliente no mostró el cuadro y el servidor no tiene forma de saberlo.
+APROBADO_EN_CUADRO = "cuadro_de_confirmacion"
+APROBADO_SOLO_TOKEN = "solo_token"
+
 
 class Aprobacion(BaseModel):
     """Lo que el usuario contesta en el cuadro de confirmación (elicitation)."""
@@ -75,13 +81,15 @@ def cliente_soporta_elicitation(ctx: Context) -> bool:
     return elicitation is not None and (elicitation.form is not None or elicitation.url is None)
 
 
-def _puede_aplicarse(respuesta: ElicitationResult[Aprobacion]) -> bool:
-    """Aceptado con la casilla marcada, o cliente sin elicitation (flujo con token)."""
+def _via_de_aprobacion(respuesta: ElicitationResult[Aprobacion]) -> str | None:
+    """Cómo se aprobó el cambio, o None si no se aprobó y no hay que aplicarlo."""
     if not isinstance(respuesta, AcceptedElicitation):
-        return False  # rechazado o cancelado
+        return None  # rechazado o cancelado
     if respuesta.data == SIN_ELICITATION:
-        return True
-    return isinstance(respuesta.data, Aprobacion) and respuesta.data.aplicar
+        return APROBADO_SOLO_TOKEN
+    if isinstance(respuesta.data, Aprobacion) and respuesta.data.aplicar:
+        return APROBADO_EN_CUADRO
+    return None  # aceptó el formulario sin marcar la casilla
 
 
 def _instrucciones(escritura: bool) -> str:
@@ -227,10 +235,11 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
         resumen de forma explícita en la conversación. Si el cliente lo soporta, el servidor además le
         muestra al usuario un cuadro de confirmación y solo aplica el cambio si lo acepta. El token
         sirve una sola vez."""
-        if not _puede_aplicarse(aprobacion):
+        via = _via_de_aprobacion(aprobacion)
+        if via is None:
             cambios.descartar(token)
             raise ToolError(MENSAJE_RECHAZO)
-        return _ejecutar(cambios.confirmar_cambio, token)
+        return {**_ejecutar(cambios.confirmar_cambio, token), "aprobacion": via}
 
     return servidor
 

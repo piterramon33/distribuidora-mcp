@@ -32,7 +32,7 @@ Los estados de pedido son `pendiente`, `confirmado`, `en_preparacion`, `enviado`
   - Cada token sirve para un solo intento: aplicado, rechazado, vencido o en conflicto, no vuelve a servir.
   - Si el stock cambió desde la propuesta, no se aplica nada y hay que proponer de nuevo.
   - El cambio de stock y el registro en `movimientos_stock` se hacen en la misma transacción.
-- **Auditoría de cada llamada.** La tabla `auditoria` guarda herramienta, parámetros, resultado, si salió bien y fecha en UTC. Incluye las llamadas que fallan: validación, modo solo lectura, token vencido, argumentos de tipo incorrecto y herramientas inexistentes. El token nunca se guarda, ni en los parámetros ni en el resultado.
+- **Auditoría de cada llamada.** La tabla `auditoria` guarda herramienta, parámetros, resultado, si salió bien y fecha en UTC. Incluye las llamadas que fallan: validación, modo solo lectura, token vencido, argumentos de tipo incorrecto y herramientas inexistentes. El token nunca se guarda, ni en los parámetros ni en el resultado. En los cambios aplicados, el campo `aprobacion` del resultado dice si la persona aprobó en el cuadro (`cuadro_de_confirmacion`) o si el cliente no lo soporta y alcanzó con el token (`solo_token`).
 - **Nada de SQL libre.** Todas las consultas son fijas y parametrizadas, con `LIMIT`. Las herramientas de lectura usan una conexión de SQLite abierta en modo `ro` y con `PRAGMA query_only`, así que no pueden escribir aunque quisieran.
 - **Validación de entradas:** fechas `AAAA-MM-DD` reales, períodos ordenados, estados permitidos, SKU con formato, cantidades enteras distintas de cero, límites entre 1 y 100, y `%` y `_` escapados en las búsquedas.
 

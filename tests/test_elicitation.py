@@ -3,11 +3,12 @@
 Cada caso corre con las dos formas de negociar el protocolo: "legacy" (el
 servidor le pregunta al cliente en medio de la llamada) y "auto" (versión nueva:
 la pregunta va en la respuesta y el cliente reintenta con lo que contestó el
-usuario). Los clientes sin elicitation están cubiertos en `test_servidor.py`.
+usuario).
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +56,8 @@ def servidor(ruta_db: Path, reloj: RelojFalso) -> ServidorAuditado:
     return crear_servidor(Config(ruta_db=ruta_db, escritura_habilitada=True), reloj=reloj)
 
 
-def llamar(servidor: ServidorAuditado, modo: str, usuario: Usuario, herramienta: str, **argumentos: Any) -> CallToolResult:
+def llamar(servidor: ServidorAuditado, modo: str, usuario: Usuario | None, herramienta: str,
+           **argumentos: Any) -> CallToolResult:
     async def _llamar() -> CallToolResult:
         async with Client(servidor, mode=modo, elicitation_callback=usuario) as cliente:
             return await cliente.call_tool(herramienta, argumentos)
@@ -81,6 +83,23 @@ def test_aceptar_aplica_el_cambio(servidor: ServidorAuditado, modo: str, ruta_db
     assert "880 → 900" in pregunta
     assert "Ingreso remito 4512" in pregunta
     assert token not in pregunta
+
+
+@pytest.mark.parametrize("con_cuadro, via", [(True, "cuadro_de_confirmacion"), (False, "solo_token")])
+def test_la_auditoria_dice_como_se_aprobo(
+    servidor: ServidorAuditado, modo: str, ruta_db: Path, con_cuadro: bool, via: str,
+) -> None:
+    usuario = Usuario("accept", {"aplicar": True})
+    token = proponer(servidor, modo, usuario)
+    cliente = usuario if con_cuadro else None
+    resultado = datos(llamar(servidor, modo, cliente, "confirmar_cambio", token=token))
+
+    assert resultado["aplicado"] is True
+    assert resultado["aprobacion"] == via
+    assert len(usuario.preguntas) == (1 if con_cuadro else 0)
+    ultima = auditoria(ruta_db)[-1]
+    assert (ultima["herramienta"], ultima["ok"]) == ("confirmar_cambio", 1)
+    assert json.loads(ultima["resultado"])["aprobacion"] == via
 
 
 @pytest.mark.parametrize("accion, contenido", [
