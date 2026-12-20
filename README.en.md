@@ -32,7 +32,7 @@ Order statuses are `pendiente` (pending), `confirmado` (confirmed), `en_preparac
   - Each token is good for one attempt: applied, declined, expired or conflicting, it never works again.
   - If stock changed since the proposal, nothing is applied and you must propose again.
   - The stock update and the `movimientos_stock` row are written in the same transaction.
-- **Every call is audited.** The `auditoria` table stores the tool, parameters, result, success flag and UTC timestamp. That includes failed calls: validation errors, read-only refusals, expired tokens, arguments of the wrong type and unknown tools. The token is never stored, neither in the parameters nor in the result.
+- **Every call is audited.** The `auditoria` table stores the tool, parameters, result, success flag and UTC timestamp. That includes failed calls: validation errors, read-only refusals, expired tokens, arguments of the wrong type and unknown tools. The token is never stored, neither in the parameters nor in the result. For applied changes, the `aprobacion` field in the result says whether the person approved in the dialog (`cuadro_de_confirmacion`) or the client does not support it and the token was enough (`solo_token`).
 - **No free-form SQL.** Every query is fixed and parameterised, with a `LIMIT`. Read tools use an SQLite connection opened in `ro` mode with `PRAGMA query_only`, so they cannot write even by mistake.
 - **Input validation:** real `YYYY-MM-DD` dates, ordered periods, allowed statuses, SKU format, non-zero integer quantities, limits between 1 and 100, and `%` and `_` escaped in searches.
 
