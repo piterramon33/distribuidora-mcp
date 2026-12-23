@@ -90,6 +90,62 @@ def test_stock_producto_inexistente(consultas: Consultas) -> None:
         consultas.stock_producto("XYZ-999")
 
 
+# ----------------------------------------------------------- productos_a_reponer
+def test_reponer_descuenta_lo_comprometido_y_ordena_por_urgencia(consultas: Consultas) -> None:
+    resultado = consultas.productos_a_reponer()
+    assert [p["sku"] for p in resultado["productos"]] == [
+        "LAC-007", "ALM-012", "ALM-019", "CON-006", "ALM-015", "BEB-006", "ALM-006", "ALM-002", "PAN-004"]
+    assert resultado["total_a_reponer"] == resultado["mostrados"] == 9
+
+    por_sku = {p["sku"]: p for p in resultado["productos"]}
+    # Hay 95 y el mínimo es 50, pero 72 ya son de pedidos: quedan 23.
+    cafe = por_sku["ALM-015"]
+    assert (cafe["stock"], cafe["comprometido_en_pedidos"], cafe["disponible"]) == (95, 72, 23)
+    assert cafe["cantidad_sugerida"] == 77  # 23 + 77 = 100, el doble del mínimo
+    # Sin stock y con 24 unidades pedidas: la sugerencia también cubre esos pedidos.
+    crema = por_sku["LAC-007"]
+    assert (crema["disponible"], crema["cantidad_sugerida"]) == (-24, 104)
+
+
+def test_reponer_coincide_con_stock_producto(consultas: Consultas, ruta_db: Path) -> None:
+    """Revisa los 60 productos: ni falta ni sobra ninguno, y los números son los mismos."""
+    with sqlite3.connect(ruta_db) as conexion:
+        skus = [f[0] for f in conexion.execute("SELECT sku FROM productos")]
+    detalle = {sku: consultas.stock_producto(sku) for sku in skus}
+    esperado = {sku for sku, d in detalle.items() if d["disponible"] < d["stock_minimo"]}
+
+    productos = consultas.productos_a_reponer(100)["productos"]
+    assert {p["sku"] for p in productos} == esperado
+    for p in productos:
+        for campo in ("stock", "stock_minimo", "comprometido_en_pedidos", "disponible"):
+            assert p[campo] == detalle[p["sku"]][campo]
+
+
+def test_reponer_en_el_minimo_justo_no_aparece(consultas: Consultas, ruta_db: Path) -> None:
+    with sqlite3.connect(ruta_db) as conexion:
+        conexion.execute("UPDATE productos SET stock = stock_minimo WHERE sku = 'ALM-012'")
+    assert "ALM-012" not in [p["sku"] for p in consultas.productos_a_reponer()["productos"]]
+
+
+def test_reponer_limite_informa_el_total(consultas: Consultas) -> None:
+    resultado = consultas.productos_a_reponer(2)
+    assert [p["sku"] for p in resultado["productos"]] == ["LAC-007", "ALM-012"]
+    assert (resultado["mostrados"], resultado["total_a_reponer"]) == (2, 9)
+
+
+def test_reponer_sin_faltantes(consultas: Consultas, ruta_db: Path) -> None:
+    with sqlite3.connect(ruta_db) as conexion:
+        conexion.execute("UPDATE productos SET stock = 100000")
+    resultado = consultas.productos_a_reponer()
+    assert (resultado["total_a_reponer"], resultado["productos"]) == (0, [])
+
+
+@pytest.mark.parametrize("limite", [0, -1, 101, "5", True])
+def test_reponer_valida_el_limite(consultas: Consultas, limite: object) -> None:
+    with pytest.raises(ErrorValidacion):
+        consultas.productos_a_reponer(limite)
+
+
 # ------------------------------------------------------------ pedidos_por_estado
 def test_pedidos_por_estado_ordenados_y_limitados(consultas: Consultas, ruta_db: Path) -> None:
     resultado = consultas.pedidos_por_estado("entregado", 5)

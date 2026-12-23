@@ -16,6 +16,9 @@ from distribuidora_mcp.errores import NoEncontrado
 
 # Pedidos que todavía no salieron: su mercadería está comprometida.
 ESTADOS_COMPROMETEN_STOCK = ("pendiente", "confirmado", "en_preparacion")
+# La compra sugerida lleva lo disponible a este múltiplo del stock mínimo. Con 1
+# el producto volvería a quedar bajo el mínimo con la primera venta.
+MULTIPLO_REPOSICION = 2
 
 
 def quitar_acentos(texto: str | None) -> str:
@@ -114,6 +117,52 @@ class Consultas:
             "comprometido_en_pedidos": comprometido,
             "disponible": stock - comprometido,
             "ultimo_ajuste": dict(ultimo) if ultimo else None,
+        }
+
+    # -------------------------------------------------------------- reposición
+    def productos_a_reponer(self, limite: Any = v.LIMITE_REPOSICION_POR_DEFECTO) -> dict[str, Any]:
+        """Productos cuyo disponible (stock menos lo comprometido) no llega al mínimo.
+
+        Primero los más urgentes: los que menos cubren de su propio mínimo.
+        """
+        limite = v.limite(limite)
+        with self._conectar() as conexion:
+            filas = conexion.execute(
+                "SELECT *, COUNT(*) OVER () AS total FROM ("
+                "  SELECT pr.sku, pr.nombre, pr.categoria, pr.unidad, pr.stock, pr.stock_minimo, "
+                "         COALESCE(c.unidades, 0) AS comprometido, "
+                "         pr.stock - COALESCE(c.unidades, 0) AS disponible "
+                "  FROM productos pr LEFT JOIN ("
+                "    SELECT i.sku, SUM(i.cantidad) AS unidades FROM pedido_items i "
+                "    JOIN pedidos p ON p.id = i.pedido_id "
+                f"    WHERE p.estado IN ({_marcadores(len(ESTADOS_COMPROMETEN_STOCK))}) GROUP BY i.sku"
+                "  ) c ON c.sku = pr.sku"
+                ") WHERE disponible < stock_minimo "
+                "ORDER BY disponible * 1.0 / MAX(stock_minimo, 1), sku LIMIT ?",
+                (*ESTADOS_COMPROMETEN_STOCK, limite)).fetchall()
+
+        return {
+            "criterio": (
+                "Productos con disponible (stock menos lo comprometido en pedidos sin enviar) por debajo "
+                f"del stock mínimo. La cantidad sugerida lleva el disponible a {MULTIPLO_REPOSICION} veces "
+                "el mínimo. No tiene en cuenta compras a proveedores que ya estén en camino."),
+            "total_a_reponer": filas[0]["total"] if filas else 0,
+            "mostrados": len(filas),
+            "limite": limite,
+            "productos": [
+                {
+                    "sku": f["sku"],
+                    "nombre": f["nombre"],
+                    "categoria": f["categoria"],
+                    "unidad": f["unidad"],
+                    "stock": f["stock"],
+                    "comprometido_en_pedidos": f["comprometido"],
+                    "disponible": f["disponible"],
+                    "stock_minimo": f["stock_minimo"],
+                    "cantidad_sugerida": MULTIPLO_REPOSICION * f["stock_minimo"] - f["disponible"],
+                }
+                for f in filas
+            ],
         }
 
     # ----------------------------------------------------------------- pedidos

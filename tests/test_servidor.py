@@ -23,7 +23,7 @@ from tests.test_cambios import RelojFalso
 RAIZ = Path(__file__).resolve().parents[1]
 HERRAMIENTAS = {
     "buscar_producto", "stock_producto", "pedidos_por_estado",
-    "ventas_por_periodo", "proponer_ajuste_stock", "confirmar_cambio",
+    "ventas_por_periodo", "productos_a_reponer", "proponer_ajuste_stock", "confirmar_cambio",
 }
 
 
@@ -71,14 +71,15 @@ def con_escritura(ruta_db: Path, reloj: RelojFalso) -> ServidorAuditado:
 
 
 # ---------------------------------------------------------------- descubrimiento
-def test_expone_las_seis_herramientas_con_sus_anotaciones(solo_lectura: ServidorAuditado) -> None:
+def test_expone_las_siete_herramientas_con_sus_anotaciones(solo_lectura: ServidorAuditado) -> None:
     async def _listar():
         async with Client(solo_lectura) as cliente:
             return (await cliente.list_tools()).tools
     herramientas = {h.name: h for h in anyio.run(_listar)}
 
     assert set(herramientas) == HERRAMIENTAS
-    for nombre in ("buscar_producto", "stock_producto", "pedidos_por_estado", "ventas_por_periodo"):
+    for nombre in ("buscar_producto", "stock_producto", "productos_a_reponer", "pedidos_por_estado",
+                   "ventas_por_periodo"):
         assert herramientas[nombre].annotations.read_only_hint is True
     assert herramientas["proponer_ajuste_stock"].annotations.read_only_hint is False
     assert herramientas["confirmar_cambio"].annotations.destructive_hint is True
@@ -94,6 +95,12 @@ def test_buscar_producto(solo_lectura: ServidorAuditado) -> None:
 def test_stock_producto(solo_lectura: ServidorAuditado) -> None:
     assert datos(llamar(solo_lectura, "stock_producto", sku="LAC-001"))["stock"] == 1150
     assert "No existe el SKU" in error(llamar(solo_lectura, "stock_producto", sku="ZZZ-000"))
+
+
+def test_productos_a_reponer(solo_lectura: ServidorAuditado) -> None:
+    resultado = datos(llamar(solo_lectura, "productos_a_reponer"))
+    assert resultado["productos"][0]["sku"] == "LAC-007"
+    assert "entre 1 y 100" in error(llamar(solo_lectura, "productos_a_reponer", limite=-1))
 
 
 def test_pedidos_por_estado(solo_lectura: ServidorAuditado) -> None:

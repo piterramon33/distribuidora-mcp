@@ -178,6 +178,16 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
         que todavía no salieron (pendiente, confirmado, en_preparacion) y lo disponible."""
         return _ejecutar(consultas.stock_producto, sku)
 
+    @servidor.tool(title="Productos a reponer", annotations=LECTURA)
+    def productos_a_reponer(
+        limite: Annotated[int, Field(description=f"Cantidad máxima de productos, entre 1 y {v.MAX_LIMITE_PEDIDOS}.")]
+        = v.LIMITE_REPOSICION_POR_DEFECTO,
+    ) -> dict[str, Any]:
+        """Qué hay que comprar: productos cuyo disponible (stock menos lo comprometido en pedidos que
+        todavía no salieron) está por debajo del mínimo, del más urgente al menos urgente, con una
+        cantidad sugerida de compra. Solo informa: no hace ningún pedido ni cambia el stock."""
+        return _ejecutar(consultas.productos_a_reponer, limite)
+
     @servidor.tool(title="Pedidos por estado", annotations=LECTURA)
     def pedidos_por_estado(
         estado: Annotated[str, Field(description=f"Uno de: {', '.join(v.ESTADOS_PEDIDO)}.")],
