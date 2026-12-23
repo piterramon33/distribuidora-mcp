@@ -14,12 +14,15 @@ Servidor [MCP](https://modelcontextprotocol.io) para una **distribuidora de alim
 |---|---|---|
 | `buscar_producto(texto)` | lectura | Busca por nombre, SKU o categoría, sin importar acentos ni mayúsculas. Máximo 20 resultados. |
 | `stock_producto(sku)` | lectura | Stock actual, stock mínimo, lo comprometido en pedidos que todavía no salieron y lo disponible. |
+| `productos_a_reponer(limite)` | lectura | Qué hay que comprar: productos cuyo disponible (stock menos lo comprometido) no llega al mínimo, del más urgente al menos urgente y con una cantidad sugerida. `limite` entre 1 y 100, por defecto 20. |
 | `pedidos_por_estado(estado, limite)` | lectura | Pedidos de un estado, del más reciente al más antiguo. `limite` entre 1 y 100, por defecto 20. |
 | `ventas_por_periodo(desde, hasta)` | lectura | Ventas agrupadas por producto entre dos fechas (máximo 366 días). |
 | `proponer_ajuste_stock(sku, cantidad, motivo)` | escritura, paso 1 | Calcula el cambio y devuelve un resumen y un token válido por 5 minutos. **No modifica stock ni pedidos**: lo único que escribe es su fila de auditoría. |
 | `confirmar_cambio(token)` | escritura, paso 2 | Aplica el ajuste propuesto y lo registra. Si el cliente lo soporta, antes le muestra al usuario un cuadro de confirmación. El token sirve una sola vez. |
 
 Los estados de pedido son `pendiente`, `confirmado`, `en_preparacion`, `enviado`, `entregado` y `cancelado`. Para las ventas cuentan todos menos `pendiente` y `cancelado`.
+
+La cantidad sugerida de `productos_a_reponer` lleva el disponible al doble del stock mínimo. Es una regla simple: no mira la velocidad de venta ni las compras que ya estén en camino.
 
 `cantidad` es una diferencia: `+200` registra un ingreso de mercadería y `-15` una baja. Se rechazan el 0 y cualquier ajuste que deje el stock por debajo de cero.
 
@@ -157,7 +160,7 @@ Para verificar que quedó registrado, corré esto. Dentro de Claude Code, `/mcp`
 claude mcp list
 ```
 
-## 5 preguntas para probarlo
+## 6 preguntas para probarlo
 
 1. "¿Qué productos lácteos tenemos y cuáles están por debajo del stock mínimo?"
 2. "¿Cuánto aceite de girasol queda disponible, descontando lo comprometido en pedidos?"
@@ -167,6 +170,7 @@ claude mcp list
    - Claude primero propone el ajuste y te muestra el resumen.
    - Solo lo aplica si respondés que sí. Si tu cliente soporta elicitation, además vas a ver el cuadro de confirmación.
    - Si en modo solo lectura hacés la misma pregunta, vas a ver el rechazo.
+6. "¿Qué tengo que reponer esta semana y cuánto conviene comprar de cada cosa?"
 
 ## Revisar la auditoría
 
@@ -179,7 +183,7 @@ uv run python -c "import sqlite3; c = sqlite3.connect('datos/distribuidora.db');
 ```
 distribuidora-mcp/
 ├── src/distribuidora_mcp/
-│   ├── server.py         # MCPServer: registra las 6 herramientas y audita cada llamada
+│   ├── server.py         # MCPServer: registra las 7 herramientas y audita cada llamada
 │   ├── consultas.py      # herramientas de lectura (conexión de solo lectura)
 │   ├── cambios.py        # proponer/confirmar, tokens en memoria
 │   ├── validacion.py     # reglas de todas las entradas

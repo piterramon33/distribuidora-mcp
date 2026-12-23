@@ -14,12 +14,15 @@ An [MCP](https://modelcontextprotocol.io) server for a **fictional food distribu
 |---|---|---|
 | `buscar_producto(texto)` | read | Search by name, SKU or category, ignoring accents and case. At most 20 results. |
 | `stock_producto(sku)` | read | Current stock, minimum stock, units committed to orders that have not shipped yet, and what is available. |
+| `productos_a_reponer(limite)` | read | What to buy: products whose available units (stock minus what is committed) fall short of the minimum, most urgent first, with a suggested quantity. `limite` between 1 and 100, default 20. |
 | `pedidos_por_estado(estado, limite)` | read | Orders in a given status, newest first. `limite` between 1 and 100, default 20. |
 | `ventas_por_periodo(desde, hasta)` | read | Sales grouped by product between two dates (366 days max). |
 | `proponer_ajuste_stock(sku, cantidad, motivo)` | write, step 1 | Computes the change and returns a summary plus a token valid for 5 minutes. **Does not change stock or orders**: the only thing it writes is its audit row. |
 | `confirmar_cambio(token)` | write, step 2 | Applies the proposed adjustment and records it. If the client supports it, the user sees a confirmation dialog first. Each token works once. |
 
 Order statuses are `pendiente` (pending), `confirmado` (confirmed), `en_preparacion` (being prepared), `enviado` (shipped), `entregado` (delivered) and `cancelado` (cancelled). Sales count every status except `pendiente` and `cancelado`.
+
+The quantity suggested by `productos_a_reponer` brings available units up to twice the minimum stock. It is a simple rule: it ignores how fast a product sells and any purchases already on the way.
 
 `cantidad` is a delta: `+200` records incoming goods and `-15` records a write-off. Zero is rejected, and so is any adjustment that would take stock below zero.
 
@@ -157,7 +160,7 @@ To check that it is registered, run this. Inside Claude Code, `/mcp` shows the c
 claude mcp list
 ```
 
-## 5 questions to try
+## 6 questions to try
 
 The server works in any language. These are the Spanish prompts with a translation:
 
@@ -169,6 +172,7 @@ The server works in any language. These are the Spanish prompts with a translati
    - Claude first proposes the adjustment and shows you the summary.
    - It applies it only if you say yes. If your client supports elicitation, you also see the confirmation dialog.
    - Asking the same thing in read-only mode shows the refusal.
+6. "¿Qué tengo que reponer esta semana y cuánto conviene comprar de cada cosa?" (What do I need to restock this week, and how much of each should I buy?)
 
 ## Inspect the audit log
 
@@ -181,7 +185,7 @@ uv run python -c "import sqlite3; c = sqlite3.connect('datos/distribuidora.db');
 ```
 distribuidora-mcp/
 ├── src/distribuidora_mcp/
-│   ├── server.py         # MCPServer: registers the 6 tools and audits every call
+│   ├── server.py         # MCPServer: registers the 7 tools and audits every call
 │   ├── consultas.py      # read tools (read-only connection)
 │   ├── cambios.py        # propose/confirm, in-memory tokens
 │   ├── validacion.py     # rules for every input
