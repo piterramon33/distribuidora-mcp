@@ -18,7 +18,7 @@ Servidor [MCP](https://modelcontextprotocol.io) para una **distribuidora de alim
 | `pedidos_por_estado(estado, limite)` | lectura | Pedidos de un estado, del más reciente al más antiguo. `limite` entre 1 y 100, por defecto 20. |
 | `ventas_por_periodo(desde, hasta)` | lectura | Ventas agrupadas por producto entre dos fechas (máximo 366 días). |
 | `proponer_ajuste_stock(sku, cantidad, motivo)` | escritura, paso 1 | Calcula el cambio y devuelve un resumen y un token válido por 5 minutos. **No modifica stock ni pedidos**: lo único que escribe es su fila de auditoría. |
-| `proponer_remito(numero, renglones)` | escritura, paso 1 | Lo mismo para un remito con varios productos: entre 1 y 20 renglones con `sku` y `cantidad`, y un solo token para todos. Avisa si ya hay un ingreso con ese número de remito. |
+| `proponer_remito(numero, renglones)` | escritura, paso 1 | Lo mismo para un remito con varios productos: entre 1 y 20 renglones con `sku` y `cantidad`, y un solo token para todos. Avisa si ese número ya se cargó con esta herramienta; no detecta uno cargado como ajuste suelto con otro motivo. |
 | `confirmar_cambio(token)` | escritura, paso 2 | Aplica el ajuste o el remito propuesto y lo registra. Si el cliente lo soporta, antes le muestra al usuario un cuadro de confirmación. El token sirve una sola vez. |
 
 Los estados de pedido son `pendiente`, `confirmado`, `en_preparacion`, `enviado`, `entregado` y `cancelado`. Para las ventas cuentan todos menos `pendiente` y `cancelado`.

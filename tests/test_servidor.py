@@ -164,6 +164,13 @@ def test_proponer_y_confirmar_remito(con_escritura: ServidorAuditado, ruta_db: P
     assert not any(propuesta["token"] in (f["parametros"] + f["resultado"]) for f in filas)
 
 
+def test_remito_con_los_renglones_como_texto_json(con_escritura: ServidorAuditado) -> None:
+    """Algunos clientes mandan las listas anidadas como una cadena JSON."""
+    renglones = json.dumps([{"sku": "ALM-012", "cantidad": 200}])
+    resultado = datos(llamar(con_escritura, "proponer_remito", numero="4512", renglones=renglones))
+    assert [r["sku"] for r in resultado["renglones"]] == ["ALM-012"]
+
+
 @pytest.mark.parametrize("renglon", [
     {"sku": "ALM-012"},
     {"sku": "ALM-012", "cantidad": True},

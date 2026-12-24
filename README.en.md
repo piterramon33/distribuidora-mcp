@@ -18,7 +18,7 @@ An [MCP](https://modelcontextprotocol.io) server for a **fictional food distribu
 | `pedidos_por_estado(estado, limite)` | read | Orders in a given status, newest first. `limite` between 1 and 100, default 20. |
 | `ventas_por_periodo(desde, hasta)` | read | Sales grouped by product between two dates (366 days max). |
 | `proponer_ajuste_stock(sku, cantidad, motivo)` | write, step 1 | Computes the change and returns a summary plus a token valid for 5 minutes. **Does not change stock or orders**: the only thing it writes is its audit row. |
-| `proponer_remito(numero, renglones)` | write, step 1 | The same for a delivery note (*remito*) with several products: 1 to 20 lines, each with `sku` and `cantidad`, and a single token for all of them. Warns if that delivery note number was already recorded. |
+| `proponer_remito(numero, renglones)` | write, step 1 | The same for a delivery note (*remito*) with several products: 1 to 20 lines, each with `sku` and `cantidad`, and a single token for all of them. Warns if that number was already recorded with this tool; it does not detect one entered as a single adjustment with a different reason. |
 | `confirmar_cambio(token)` | write, step 2 | Applies the proposed adjustment or delivery note and records it. If the client supports it, the user sees a confirmation dialog first. Each token works once. |
 
 Order statuses are `pendiente` (pending), `confirmado` (confirmed), `en_preparacion` (being prepared), `enviado` (shipped), `entregado` (delivered) and `cancelado` (cancelled). Sales count every status except `pendiente` and `cancelado`.
