@@ -23,7 +23,8 @@ from tests.test_cambios import RelojFalso
 RAIZ = Path(__file__).resolve().parents[1]
 HERRAMIENTAS = {
     "buscar_producto", "stock_producto", "pedidos_por_estado",
-    "ventas_por_periodo", "productos_a_reponer", "proponer_ajuste_stock", "confirmar_cambio",
+    "ventas_por_periodo", "productos_a_reponer", "proponer_ajuste_stock",
+    "proponer_remito", "confirmar_cambio",
 }
 
 
@@ -71,7 +72,7 @@ def con_escritura(ruta_db: Path, reloj: RelojFalso) -> ServidorAuditado:
 
 
 # ---------------------------------------------------------------- descubrimiento
-def test_expone_las_siete_herramientas_con_sus_anotaciones(solo_lectura: ServidorAuditado) -> None:
+def test_expone_las_ocho_herramientas_con_sus_anotaciones(solo_lectura: ServidorAuditado) -> None:
     async def _listar():
         async with Client(solo_lectura) as cliente:
             return (await cliente.list_tools()).tools
@@ -81,9 +82,14 @@ def test_expone_las_siete_herramientas_con_sus_anotaciones(solo_lectura: Servido
     for nombre in ("buscar_producto", "stock_producto", "productos_a_reponer", "pedidos_por_estado",
                    "ventas_por_periodo"):
         assert herramientas[nombre].annotations.read_only_hint is True
-    assert herramientas["proponer_ajuste_stock"].annotations.read_only_hint is False
+    for nombre in ("proponer_ajuste_stock", "proponer_remito"):
+        assert herramientas[nombre].annotations.read_only_hint is False
+        assert herramientas[nombre].annotations.destructive_hint is False
+        assert "aprobación explícita" in herramientas[nombre].description
     assert herramientas["confirmar_cambio"].annotations.destructive_hint is True
-    assert "aprobación explícita" in herramientas["proponer_ajuste_stock"].description
+    # El modelo ve qué lleva cada renglón del remito, no una lista sin forma.
+    esquema = json.dumps(herramientas["proponer_remito"].input_schema)
+    assert '"cantidad"' in esquema and '"sku"' in esquema
 
 
 # ------------------------------------------------------- herramientas de lectura
@@ -143,6 +149,42 @@ def test_escritura_en_modo_solo_lectura(solo_lectura: ServidorAuditado, ruta_db:
     assert "DISTRIBUIDORA_PERMITIR_ESCRITURA=si" in mensaje
     assert "modo solo lectura" in error(llamar(solo_lectura, "confirmar_cambio", token="x" * 32))
     assert stock(ruta_db, "CON-001") == 880
+
+
+def test_proponer_y_confirmar_remito(con_escritura: ServidorAuditado, ruta_db: Path) -> None:
+    renglones = [{"sku": "ALM-012", "cantidad": 200}, {"sku": "CON-001", "cantidad": 20}]
+    propuesta = datos(llamar(con_escritura, "proponer_remito", numero="4512", renglones=renglones))
+    assert (stock(ruta_db, "ALM-012"), stock(ruta_db, "CON-001")) == (0, 880)
+
+    assert datos(llamar(con_escritura, "confirmar_cambio", token=propuesta["token"]))["remito"] == "4512"
+    assert (stock(ruta_db, "ALM-012"), stock(ruta_db, "CON-001")) == (200, 900)
+
+    filas = auditoria(ruta_db)
+    assert json.loads(filas[0]["parametros"]) == {"numero": "4512", "renglones": renglones}
+    assert not any(propuesta["token"] in (f["parametros"] + f["resultado"]) for f in filas)
+
+
+@pytest.mark.parametrize("renglon", [
+    {"sku": "ALM-012"},
+    {"sku": "ALM-012", "cantidad": True},
+    {"sku": "ALM-012", "cantidad": "muchas"},
+    {"sku": "ALM-012", "cantidad": 5, "precio": 100},  # un campo desconocido no se ignora en silencio
+])
+def test_remito_con_un_renglon_mal_formado(con_escritura: ServidorAuditado, renglon: dict[str, Any]) -> None:
+    assert llamar(con_escritura, "proponer_remito", numero="4512", renglones=[renglon]).is_error
+
+
+def test_un_remito_del_tamano_maximo_entra_entero_en_la_auditoria(
+    con_escritura: ServidorAuditado, ruta_db: Path,
+) -> None:
+    with sqlite3.connect(ruta_db) as conexion:
+        skus = [f[0] for f in conexion.execute("SELECT sku FROM productos ORDER BY sku LIMIT 20")]
+    token = datos(llamar(con_escritura, "proponer_remito", numero="0001-00004512",
+                         renglones=[{"sku": s, "cantidad": 100_000} for s in skus]))["token"]
+    llamar(con_escritura, "confirmar_cambio", token=token)
+    guardado = json.loads(auditoria(ruta_db)[-1]["resultado"])  # si estuviera recortado no sería JSON
+    assert guardado["aprobacion"] == "solo_token"
+    assert [r["sku"] for r in guardado["renglones"]] == skus
 
 
 def test_cantidad_de_tipo_incorrecto(con_escritura: ServidorAuditado) -> None:

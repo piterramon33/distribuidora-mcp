@@ -100,3 +100,34 @@ def test_motivo_rechaza(entrada: object) -> None:
 def test_token_rechaza_formato(entrada: object) -> None:
     with pytest.raises(ErrorValidacion):
         v.token(entrada)
+
+
+# ---------------------------------------------------------------------- remitos
+def test_numero_remito_normaliza() -> None:
+    assert v.numero_remito(" a-4512 ") == "A-4512"
+
+
+@pytest.mark.parametrize("entrada", ["", "45 12", "4512; DROP", "x" * 21, 4512, None])
+def test_numero_remito_rechaza(entrada: object) -> None:
+    with pytest.raises(ErrorValidacion):
+        v.numero_remito(entrada)
+
+
+def test_renglones_remito_normaliza() -> None:
+    assert v.renglones_remito([{"sku": " alm-001 ", "cantidad": 3}]) == [("ALM-001", 3)]
+
+
+@pytest.mark.parametrize("entrada, mensaje", [
+    ([], "entre 1 y 20"),
+    ("ALM-001", "entre 1 y 20"),
+    ([{"sku": f"ALM-{n:03}", "cantidad": 1} for n in range(21)], "entre 1 y 20"),
+    (["ALM-001"], "Renglón 1"),
+    ([{"sku": "ALM-001", "cantidad": 5}, {"sku": "ALM-002"}], "Renglón 2"),
+    ([{"sku": "ALM-001", "cantidad": 0}], "no puede ser 0"),
+    ([{"sku": "ALM-001", "cantidad": True}], "número entero"),
+    ([{"sku": "ALM-001", "cantidad": -5}], "positiva"),
+    ([{"sku": "ALM-001", "cantidad": 5}, {"sku": "alm-001", "cantidad": 2}], "repetido"),
+])
+def test_renglones_remito_rechaza(entrada: object, mensaje: str) -> None:
+    with pytest.raises(ErrorValidacion, match=mensaje):
+        v.renglones_remito(entrada)

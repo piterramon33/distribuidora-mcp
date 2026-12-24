@@ -176,3 +176,31 @@ def test_el_modelo_no_ve_ni_puede_completar_la_aprobacion(
                        aprobacion={"action": "accept", "data": {"aplicar": True}})
     assert respuesta.is_error
     assert stock(ruta_db, SKU) == 880
+
+
+# ---------------------------------------------------------------------- remitos
+RENGLONES = [{"sku": "ALM-012", "cantidad": 200}, {"sku": SKU, "cantidad": 20}]
+
+
+def proponer_remito(servidor: ServidorAuditado, modo: str, usuario: Usuario) -> str:
+    return datos(llamar(servidor, modo, usuario, "proponer_remito", numero="4512", renglones=RENGLONES))["token"]
+
+
+def test_un_solo_cuadro_aprueba_el_remito_entero(servidor: ServidorAuditado, modo: str, ruta_db: Path) -> None:
+    usuario = Usuario("accept", {"aplicar": True})
+    token = proponer_remito(servidor, modo, usuario)
+    resultado = datos(llamar(servidor, modo, usuario, "confirmar_cambio", token=token))
+
+    assert resultado["aprobacion"] == "cuadro_de_confirmacion"
+    [pregunta] = usuario.preguntas
+    assert "Remito 4512" in pregunta
+    assert "0 → 200" in pregunta and "880 → 900" in pregunta
+    assert (stock(ruta_db, "ALM-012"), stock(ruta_db, SKU)) == (200, 900)
+
+
+def test_rechazar_el_remito_no_aplica_ningun_renglon(servidor: ServidorAuditado, modo: str, ruta_db: Path) -> None:
+    usuario = Usuario("decline")
+    token = proponer_remito(servidor, modo, usuario)
+    assert "no aprobó" in error(llamar(servidor, modo, usuario, "confirmar_cambio", token=token))
+    assert (stock(ruta_db, "ALM-012"), stock(ruta_db, SKU)) == (0, 880)
+    assert "ya usado" in error(llamar(servidor, modo, usuario, "confirmar_cambio", token=token))

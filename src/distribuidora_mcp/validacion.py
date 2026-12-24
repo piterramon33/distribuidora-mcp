@@ -23,9 +23,12 @@ MAX_FILAS_VENTAS = 100
 LIMITE_REPOSICION_POR_DEFECTO = 20
 MAX_DIAS_PERIODO = 366
 MAX_CANTIDAD_AJUSTE = 100_000
+# Con 20 renglones el resultado de confirmar entra entero en una fila de auditoría.
+MAX_RENGLONES_REMITO = 20
 
 _PATRON_SKU = re.compile(r"^[A-Z0-9][A-Z0-9-]{2,19}$")
 _PATRON_FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PATRON_REMITO = re.compile(r"^[A-Z0-9][A-Z0-9-]{0,19}$")
 _PATRON_TOKEN = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 
 
@@ -100,6 +103,40 @@ def cantidad_ajuste(valor: Any) -> int:
     return valor
 
 
+def numero_remito(valor: Any) -> str:
+    if not isinstance(valor, str) or not _PATRON_REMITO.fullmatch(valor.strip().upper()):
+        raise ErrorValidacion(
+            "Número de remito inválido. Usá letras, números y guiones (1 a 20 caracteres), "
+            "por ejemplo '4512' o '0001-00004512'.")
+    return valor.strip().upper()
+
+
+def renglones_remito(valor: Any) -> list[tuple[str, int]]:
+    """Renglones de un remito como pares (sku, cantidad). Un remito solo ingresa mercadería."""
+    if not isinstance(valor, list) or not 1 <= len(valor) <= MAX_RENGLONES_REMITO:
+        raise ErrorValidacion(f"El remito tiene que tener entre 1 y {MAX_RENGLONES_REMITO} renglones.")
+    renglones: list[tuple[str, int]] = []
+    vistos: set[str] = set()
+    for numero, renglon in enumerate(valor, start=1):
+        if not isinstance(renglon, dict):
+            raise ErrorValidacion(f"Renglón {numero}: tiene que indicar 'sku' y 'cantidad'.")
+        try:
+            codigo = sku(renglon.get("sku"))
+            cantidad = cantidad_ajuste(renglon.get("cantidad"))
+        except ErrorValidacion as error:
+            raise ErrorValidacion(f"Renglón {numero}: {error}") from None
+        if cantidad < 0:
+            raise ErrorValidacion(
+                f"Renglón {numero}: la cantidad de {codigo} tiene que ser positiva, porque un remito "
+                "ingresa mercadería. Para una baja usá proponer_ajuste_stock.")
+        if codigo in vistos:
+            raise ErrorValidacion(
+                f"Renglón {numero}: {codigo} está repetido. Revisá el remito y dejá un solo renglón por producto.")
+        vistos.add(codigo)
+        renglones.append((codigo, cantidad))
+    return renglones
+
+
 def motivo(valor: Any) -> str:
     if not isinstance(valor, str):
         raise ErrorValidacion("El motivo tiene que ser una cadena.")
@@ -111,5 +148,5 @@ def motivo(valor: Any) -> str:
 
 def token(valor: Any) -> str:
     if not isinstance(valor, str) or not _PATRON_TOKEN.fullmatch(valor.strip()):
-        raise ErrorValidacion("Token con formato inválido. Usá el token exacto que devolvió proponer_ajuste_stock.")
+        raise ErrorValidacion("Token con formato inválido. Usá el token exacto que devolvió la propuesta.")
     return valor.strip()

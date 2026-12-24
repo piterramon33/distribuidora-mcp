@@ -1,10 +1,11 @@
 """Ajustes de stock con doble confirmación.
 
-1. `proponer_ajuste_stock` valida, calcula el resultado y devuelve un token.
-   No toca ninguna tabla del negocio: la propuesta vive en memoria y el token
-   se guarda solo como hash.
+1. `proponer_ajuste_stock` (un producto) o `proponer_remito` (varios) validan,
+   calculan el resultado y devuelven un token. No tocan ninguna tabla del negocio:
+   la propuesta vive en memoria y el token se guarda solo como hash.
 2. `confirmar_cambio` consume el token (una sola vez) y aplica el cambio en una
-   transacción que también registra el movimiento.
+   transacción que también registra los movimientos. Un remito se aplica entero o
+   no se aplica.
 
 Límite de diseño: el token garantiza que lo que se confirma es exactamente lo que
 se propuso y que vence a los 5 minutos, pero no prueba que un humano aprobó. Si el
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -43,20 +45,38 @@ def hash_token(token: str) -> str:
 
 
 @dataclass(frozen=True)
-class Propuesta:
+class Renglon:
     sku: str
     nombre: str
     unidad: str
     cantidad: int
-    motivo: str
     stock_anterior: int
     stock_resultante: int
+
+    def detalle(self) -> str:
+        signo = "+" if self.cantidad > 0 else ""
+        return (f"{self.sku} ({self.nombre}): {self.stock_anterior} → "
+                f"{self.stock_resultante} {self.unidad}(s) ({signo}{self.cantidad})")
+
+
+@dataclass(frozen=True)
+class Propuesta:
+    """Uno o más renglones que se aplican todos juntos o no se aplica ninguno."""
+
+    renglones: tuple[Renglon, ...]
+    motivo: str
     vence: datetime
+    remito: str | None = None  # None: ajuste de un solo producto
+    aviso: str | None = None
 
     def resumen(self) -> str:
-        signo = "+" if self.cantidad > 0 else ""
-        return (f"Ajuste de stock de {self.sku} ({self.nombre}): {self.stock_anterior} → "
-                f"{self.stock_resultante} {self.unidad}(s) ({signo}{self.cantidad}). Motivo: {self.motivo}")
+        if self.remito is None:
+            return f"Ajuste de stock de {self.renglones[0].detalle()}. Motivo: {self.motivo}"
+        lineas = [f"Remito {self.remito}, {len(self.renglones)} producto(s):",
+                  *(f"- {r.detalle()}" for r in self.renglones)]
+        if self.aviso:
+            lineas.append(self.aviso)
+        return "\n".join(lineas)
 
 
 class Cambios:
@@ -93,37 +113,76 @@ class Cambios:
         motivo = v.motivo(motivo)
 
         with conexion_lectura(self._ruta_db) as conexion:
-            producto = conexion.execute(
-                "SELECT nombre, unidad, stock FROM productos WHERE sku = ? LIMIT 1", (sku,)).fetchone()
-        if producto is None:
-            raise NoEncontrado(f"No existe el SKU {sku}. Probá con buscar_producto.")
-
-        resultante = producto["stock"] + cantidad
-        if resultante < 0:
+            [renglon] = self._armar_renglones(conexion, [(sku, cantidad)])
+        if renglon.stock_resultante < 0:
             raise ConflictoDeStock(
-                f"El ajuste dejaría el stock de {sku} en {resultante}: hay {producto['stock']} "
+                f"El ajuste dejaría el stock de {sku} en {renglon.stock_resultante}: hay {renglon.stock_anterior} "
                 f"y querés restar {abs(cantidad)}. El stock no puede ser negativo.")
 
+        return {
+            **self._guardar((renglon,), motivo),
+            "sku": sku,
+            "cantidad": cantidad,
+            "stock_actual": renglon.stock_anterior,
+            "stock_resultante": renglon.stock_resultante,
+        }
+
+    def proponer_remito(self, numero: Any, renglones: Any) -> dict[str, Any]:
+        """Ingreso de varios productos con un solo token: se aplica todo o nada."""
+        self._exigir_escritura()
+        numero = v.numero_remito(numero)
+        pedidos = v.renglones_remito(renglones)
+        motivo = f"Ingreso remito {numero}"
+
+        with conexion_lectura(self._ruta_db) as conexion:
+            armados = self._armar_renglones(conexion, pedidos)
+            previo = conexion.execute(
+                "SELECT fecha FROM movimientos_stock WHERE motivo = ? ORDER BY id DESC LIMIT 1", (motivo,)).fetchone()
+        # Avisa pero no bloquea: dos proveedores pueden usar el mismo número.
+        aviso = (f"ATENCIÓN: ya hay un ingreso registrado con el remito {numero} ({previo['fecha'][:10]}). "
+                 "Revisá que no sea el mismo.") if previo else None
+
+        return {
+            **self._guardar(tuple(armados), motivo, remito=numero, aviso=aviso),
+            "remito": numero,
+            "aviso": aviso,
+            "renglones": [
+                {"sku": r.sku, "nombre": r.nombre, "cantidad": r.cantidad,
+                 "stock_actual": r.stock_anterior, "stock_resultante": r.stock_resultante}
+                for r in armados],
+        }
+
+    @staticmethod
+    def _armar_renglones(conexion: sqlite3.Connection, pedidos: list[tuple[str, int]]) -> list[Renglon]:
+        renglones, faltantes = [], []
+        for sku, cantidad in pedidos:
+            producto = conexion.execute(
+                "SELECT nombre, unidad, stock FROM productos WHERE sku = ? LIMIT 1", (sku,)).fetchone()
+            if producto is None:
+                faltantes.append(sku)
+                continue
+            renglones.append(Renglon(
+                sku=sku, nombre=producto["nombre"], unidad=producto["unidad"], cantidad=cantidad,
+                stock_anterior=producto["stock"], stock_resultante=producto["stock"] + cantidad))
+        if faltantes:
+            raise NoEncontrado(f"No existe el SKU {', '.join(faltantes)}. Probá con buscar_producto.")
+        return renglones
+
+    def _guardar(self, renglones: tuple[Renglon, ...], motivo: str, *, remito: str | None = None,
+                 aviso: str | None = None) -> dict[str, Any]:
+        """Deja la propuesta pendiente en memoria y devuelve lo común a todas las propuestas."""
         ahora = self._reloj()
-        propuesta = Propuesta(
-            sku=sku, nombre=producto["nombre"], unidad=producto["unidad"], cantidad=cantidad,
-            motivo=motivo, stock_anterior=producto["stock"], stock_resultante=resultante,
-            vence=ahora + self._ttl,
-        )
+        propuesta = Propuesta(renglones=renglones, motivo=motivo, vence=ahora + self._ttl,
+                              remito=remito, aviso=aviso)
         token = secrets.token_urlsafe(24)
         with self._candado:
             self._descartar_vencidas(ahora)
             self._pendientes[hash_token(token)] = propuesta
-
         return {
             "token": token,
             "vence": propuesta.vence.isoformat(timespec="seconds"),
             "vence_en_segundos": int(self._ttl.total_seconds()),
             "resumen": propuesta.resumen(),
-            "sku": sku,
-            "cantidad": cantidad,
-            "stock_actual": propuesta.stock_anterior,
-            "stock_resultante": resultante,
             "motivo": motivo,
             "aplicado": False,
             "siguiente_paso": (
@@ -144,9 +203,9 @@ class Cambios:
             propuesta = self._pendientes.get(clave)
             if propuesta is not None and self._reloj() >= propuesta.vence:
                 del self._pendientes[clave]
-                raise ErrorToken("El token venció (dura 5 minutos). No se aplicó nada; proponé el ajuste de nuevo.")
+                raise ErrorToken("El token venció (dura 5 minutos). No se aplicó nada; hacé la propuesta de nuevo.")
         if propuesta is None:
-            raise ErrorToken("Token inexistente o ya usado. Proponé el ajuste de nuevo con proponer_ajuste_stock.")
+            raise ErrorToken("Token inexistente o ya usado. Hacé la propuesta de nuevo.")
         return propuesta
 
     def descartar(self, token: Any) -> bool:
@@ -166,37 +225,66 @@ class Cambios:
         with self._candado:
             propuesta = self._pendientes.pop(clave, None)
         if propuesta is None:
-            raise ErrorToken("Token inexistente o ya usado. Proponé el ajuste de nuevo con proponer_ajuste_stock.")
+            raise ErrorToken("Token inexistente o ya usado. Hacé la propuesta de nuevo.")
         if self._reloj() >= propuesta.vence:
-            raise ErrorToken("El token venció (dura 5 minutos). No se aplicó nada; proponé el ajuste de nuevo.")
+            raise ErrorToken("El token venció (dura 5 minutos). No se aplicó nada; hacé la propuesta de nuevo.")
 
         fecha = self._reloj().isoformat(timespec="seconds")
         with conexion_escritura(self._ruta_db) as conexion:
-            fila = conexion.execute(
-                "SELECT stock FROM productos WHERE sku = ? LIMIT 1", (propuesta.sku,)).fetchone()
-            if fila is None:
-                raise NoEncontrado(f"El SKU {propuesta.sku} ya no existe. No se aplicó nada.")
-            if fila["stock"] != propuesta.stock_anterior:
-                raise ConflictoDeStock(
-                    f"El stock de {propuesta.sku} cambió desde la propuesta (era {propuesta.stock_anterior}, "
-                    f"ahora es {fila['stock']}). No se aplicó nada; proponé el ajuste de nuevo.")
-            actualizado = conexion.execute(
-                "UPDATE productos SET stock = ? WHERE sku = ? AND stock = ?",
-                (propuesta.stock_resultante, propuesta.sku, propuesta.stock_anterior))
-            if actualizado.rowcount != 1:  # pragma: no cover - protegido por BEGIN IMMEDIATE
-                raise ConflictoDeStock("No se pudo aplicar el ajuste. No se modificó nada.")
-            movimiento = conexion.execute(
-                "INSERT INTO movimientos_stock (sku, cantidad, stock_anterior, stock_nuevo, motivo, fecha, token_hash) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (propuesta.sku, propuesta.cantidad, propuesta.stock_anterior, propuesta.stock_resultante,
-                 propuesta.motivo, fecha, clave))
+            # Primero se revisan todos los renglones y después se escribe. Si algo
+            # falla en el medio, la transacción deshace todo.
+            self._verificar_stock(conexion, propuesta)
+            movimientos = [
+                self._aplicar_renglon(conexion, renglon, propuesta.motivo, fecha,
+                                      clave if propuesta.remito is None else f"{clave}:{numero}")
+                for numero, renglon in enumerate(propuesta.renglones, start=1)]
 
+        if propuesta.remito is not None:
+            return {
+                "aplicado": True,
+                "remito": propuesta.remito,
+                "fecha": fecha,
+                "renglones": [
+                    {"sku": r.sku, "cantidad": r.cantidad,
+                     "stock_anterior": r.stock_anterior, "stock_nuevo": r.stock_resultante}
+                    for r in propuesta.renglones],
+            }
+        [renglon] = propuesta.renglones
         return {
             "aplicado": True,
-            "movimiento_id": movimiento.lastrowid,
+            "movimiento_id": movimientos[0],
             "resumen": propuesta.resumen(),
-            "sku": propuesta.sku,
-            "stock_anterior": propuesta.stock_anterior,
-            "stock_nuevo": propuesta.stock_resultante,
+            "sku": renglon.sku,
+            "stock_anterior": renglon.stock_anterior,
+            "stock_nuevo": renglon.stock_resultante,
             "fecha": fecha,
         }
+
+    @staticmethod
+    def _verificar_stock(conexion: sqlite3.Connection, propuesta: Propuesta) -> None:
+        cambiados = []
+        for renglon in propuesta.renglones:
+            fila = conexion.execute(
+                "SELECT stock FROM productos WHERE sku = ? LIMIT 1", (renglon.sku,)).fetchone()
+            if fila is None:
+                raise NoEncontrado(f"El SKU {renglon.sku} ya no existe. No se aplicó nada.")
+            if fila["stock"] != renglon.stock_anterior:
+                cambiados.append(f"{renglon.sku} (era {renglon.stock_anterior}, ahora es {fila['stock']})")
+        if cambiados:
+            raise ConflictoDeStock(
+                f"El stock cambió desde la propuesta: {', '.join(cambiados)}. "
+                "No se aplicó nada; hacé la propuesta de nuevo.")
+
+    @staticmethod
+    def _aplicar_renglon(conexion: sqlite3.Connection, renglon: Renglon, motivo: str, fecha: str,
+                         token_hash: str) -> int | None:
+        actualizado = conexion.execute(
+            "UPDATE productos SET stock = ? WHERE sku = ? AND stock = ?",
+            (renglon.stock_resultante, renglon.sku, renglon.stock_anterior))
+        if actualizado.rowcount != 1:  # pragma: no cover - protegido por BEGIN IMMEDIATE
+            raise ConflictoDeStock("No se pudo aplicar el cambio. No se modificó nada.")
+        return conexion.execute(
+            "INSERT INTO movimientos_stock (sku, cantidad, stock_anterior, stock_nuevo, motivo, fecha, token_hash) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (renglon.sku, renglon.cantidad, renglon.stock_anterior, renglon.stock_resultante,
+             motivo, fecha, token_hash)).lastrowid

@@ -176,3 +176,96 @@ def test_modo_solo_lectura_rechaza_proponer_y_confirmar(ruta_db: Path) -> None:
         solo_lectura.confirmar_cambio("x" * 32)
     assert solo_lectura.pendientes() == 0
     assert _volcado(ruta_db) == antes
+
+
+# ---------------------------------------------------------------------- remitos
+REMITO = [{"sku": "ALM-012", "cantidad": 200}, {"sku": "CON-001", "cantidad": 20}, {"sku": "ALM-001", "cantidad": 30}]
+STOCK_INICIAL = {"ALM-012": 0, "CON-001": 880, "ALM-001": 420}
+
+
+def _stocks(ruta: Path) -> dict[str, int]:
+    return {sku: _stock(ruta, sku) for sku in STOCK_INICIAL}
+
+
+def test_proponer_remito_no_escribe_y_muestra_todos_los_renglones(cambios: Cambios, ruta_db: Path) -> None:
+    antes = _volcado(ruta_db)
+    resultado = cambios.proponer_remito("4512", REMITO)
+    assert _volcado(ruta_db) == antes
+    assert (resultado["remito"], resultado["aplicado"], resultado["aviso"]) == ("4512", False, None)
+    for esperado in ("Remito 4512, 3 producto(s)", "0 → 200", "880 → 900", "420 → 450"):
+        assert esperado in resultado["resumen"]
+    assert cambios.pendientes() == 1  # un solo token para todo el remito
+
+
+def test_confirmar_remito_aplica_todos_los_renglones(cambios: Cambios, ruta_db: Path) -> None:
+    token = cambios.proponer_remito("4512", REMITO)["token"]
+    resultado = cambios.confirmar_cambio(token)
+
+    assert resultado["aplicado"] is True
+    assert [(r["sku"], r["stock_nuevo"]) for r in resultado["renglones"]] == [
+        ("ALM-012", 200), ("CON-001", 900), ("ALM-001", 450)]
+    assert _stocks(ruta_db) == {"ALM-012": 200, "CON-001": 900, "ALM-001": 450}
+    clave = hash_token(token)
+    assert _movimientos(ruta_db) == [
+        ("ALM-012", 200, 0, 200, "Ingreso remito 4512", f"{clave}:1"),
+        ("CON-001", 20, 880, 900, "Ingreso remito 4512", f"{clave}:2"),
+        ("ALM-001", 30, 420, 450, "Ingreso remito 4512", f"{clave}:3")]
+    with pytest.raises(ErrorToken, match="ya usado"):
+        cambios.confirmar_cambio(token)
+
+
+def test_remito_de_un_solo_renglon(cambios: Cambios, ruta_db: Path) -> None:
+    cambios.confirmar_cambio(cambios.proponer_remito("4512", REMITO[:1])["token"])
+    assert _stock(ruta_db, "ALM-012") == 200
+
+
+def test_si_cambio_el_stock_de_un_renglon_no_se_aplica_ninguno(cambios: Cambios, ruta_db: Path) -> None:
+    remito = cambios.proponer_remito("4512", REMITO)["token"]
+    cambios.confirmar_cambio(cambios.proponer_ajuste_stock("ALM-001", -5, "Paquetes rotos")["token"])
+    with pytest.raises(ConflictoDeStock, match=r"ALM-001 \(era 420, ahora es 415\)"):
+        cambios.confirmar_cambio(remito)
+    assert _stocks(ruta_db) == {**STOCK_INICIAL, "ALM-001": 415}
+    assert len(_movimientos(ruta_db)) == 1
+    with pytest.raises(ErrorToken, match="ya usado"):
+        cambios.confirmar_cambio(remito)
+
+
+def test_si_falla_un_renglon_a_mitad_de_camino_se_deshace_todo(cambios: Cambios, ruta_db: Path) -> None:
+    """La base rechaza el segundo renglón cuando el primero ya se escribió."""
+    token = cambios.proponer_remito("4512", REMITO)["token"]
+    with sqlite3.connect(ruta_db) as conexion:
+        conexion.execute(
+            "INSERT INTO movimientos_stock (sku, cantidad, stock_anterior, stock_nuevo, motivo, fecha, token_hash) "
+            "VALUES ('LAC-001', 1, 1, 2, 'Ocupa el hash', '2026-06-30', ?)", (f"{hash_token(token)}:2",))
+    with pytest.raises(sqlite3.IntegrityError):
+        cambios.confirmar_cambio(token)
+    assert _stocks(ruta_db) == STOCK_INICIAL
+    assert [m[0] for m in _movimientos(ruta_db)] == ["LAC-001"]
+
+
+def test_remito_vencido_no_aplica_nada(cambios: Cambios, reloj: RelojFalso, ruta_db: Path) -> None:
+    token = cambios.proponer_remito("4512", REMITO)["token"]
+    reloj.avanzar(300)
+    with pytest.raises(ErrorToken, match="venció"):
+        cambios.confirmar_cambio(token)
+    assert _stocks(ruta_db) == STOCK_INICIAL
+
+
+def test_remito_informa_todos_los_sku_que_no_existen(cambios: Cambios) -> None:
+    renglones = [REMITO[0], {"sku": "XYZ-998", "cantidad": 1}, REMITO[1], {"sku": "XYZ-999", "cantidad": 1}]
+    with pytest.raises(NoEncontrado, match="XYZ-998, XYZ-999"):
+        cambios.proponer_remito("4512", renglones)
+    assert cambios.pendientes() == 0
+
+
+def test_avisa_si_el_remito_ya_se_habia_cargado(cambios: Cambios) -> None:
+    cambios.confirmar_cambio(cambios.proponer_remito("4512", REMITO)["token"])
+    repetido = cambios.proponer_remito("4512", REMITO)
+    assert "ya hay un ingreso registrado con el remito 4512 (2026-06-30)" in repetido["aviso"]
+    assert repetido["aviso"] in repetido["resumen"]  # así también aparece en el cuadro
+    assert cambios.proponer_remito("4513", REMITO)["aviso"] is None
+
+
+def test_remito_en_modo_solo_lectura(ruta_db: Path) -> None:
+    with pytest.raises(EscrituraDeshabilitada):
+        Cambios(ruta_db, escritura_habilitada=False).proponer_remito("4512", REMITO)

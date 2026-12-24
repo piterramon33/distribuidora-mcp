@@ -29,7 +29,7 @@ from mcp.server.mcpserver import (
 )
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.types import CallToolResult, InputRequiredResult, TextContent, ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from distribuidora_mcp import validacion as v
 from distribuidora_mcp.auditoria import Auditoria, Reloj, ahora_utc
@@ -51,7 +51,7 @@ CONFIRMACION = ToolAnnotations(read_only_hint=False, destructive_hint=True, idem
 
 
 MENSAJE_RECHAZO = (
-    "El usuario no aprobó el ajuste en el cuadro de confirmación. No se aplicó nada y el token "
+    "El usuario no aprobó el cambio en el cuadro de confirmación. No se aplicó nada y el token "
     "quedó anulado. No lo vuelvas a intentar salvo que el usuario lo pida."
 )
 SIN_ELICITATION = "cliente_sin_elicitation"
@@ -66,8 +66,17 @@ APROBADO_SOLO_TOKEN = "solo_token"
 class Aprobacion(BaseModel):
     """Lo que el usuario contesta en el cuadro de confirmación (elicitation)."""
 
-    aplicar: bool = Field(default=False, title="Aplicar el ajuste",
+    aplicar: bool = Field(default=False, title="Aplicar el cambio",
                           description="Marcá la casilla para aplicar este cambio de stock.")
+
+
+class RenglonRemito(BaseModel):
+    """Un producto del remito, tal como lo ve el modelo en el esquema de la herramienta."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sku: str = Field(description="Código del producto, por ejemplo ALM-001.")
+    cantidad: int = Field(strict=True, description="Unidades que ingresan. Tiene que ser mayor que 0.")
 
 
 def cliente_soporta_elicitation(ctx: Context) -> bool:
@@ -99,7 +108,8 @@ def _instrucciones(escritura: bool) -> str:
     return (
         "Datos de una distribuidora de alimentos FICTICIA (productos, stock y pedidos inventados). "
         f"{modo} "
-        "Para modificar stock: primero proponer_ajuste_stock, mostrale el resumen al usuario, "
+        "Para modificar stock: primero proponer_ajuste_stock (un producto) o proponer_remito "
+        "(varios productos que entraron juntos), mostrale el resumen al usuario, "
         "y llamá a confirmar_cambio solo si el usuario lo aprueba de forma explícita en su mensaje. "
         "Si el cliente lo soporta, confirmar_cambio además le muestra al usuario un cuadro de "
         "confirmación. Nunca confirmes por tu cuenta. Importes en pesos argentinos; fechas AAAA-MM-DD."
@@ -218,6 +228,19 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
         llamar a confirmar_cambio."""
         return _ejecutar(cambios.proponer_ajuste_stock, sku, cantidad, motivo)
 
+    @servidor.tool(title="Proponer ingreso de remito", annotations=PROPUESTA)
+    def proponer_remito(
+        numero: Annotated[str, Field(description="Número del remito, por ejemplo '4512' o '0001-00004512'.")],
+        renglones: Annotated[list[RenglonRemito], Field(
+            description=f"Productos que entraron, entre 1 y {v.MAX_RENGLONES_REMITO}, sin repetir SKU.")],
+    ) -> dict[str, Any]:
+        """Paso 1 de 2. Prepara el ingreso de un remito con varios productos SIN aplicarlo: devuelve un
+        resumen y un solo token que vence en 5 minutos. Al confirmar se cargan todos los renglones o
+        ninguno. Si no sabés un SKU, buscalo antes con buscar_producto. Mostrale el resumen completo al
+        usuario, incluido el aviso si lo hay, y esperá su aprobación explícita antes de llamar a
+        confirmar_cambio."""
+        return _ejecutar(cambios.proponer_remito, numero, [r.model_dump() for r in renglones])
+
     def pedir_aprobacion(token: str, ctx: Context):
         """Resolver de `confirmar_cambio`: corre antes de la herramienta.
 
@@ -231,17 +254,17 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
         if not cliente_soporta_elicitation(ctx):
             return SIN_ELICITATION
         return Elicit(
-            f"¿Aplicar este ajuste de stock?\n\n{propuesta.resumen()}\n\n"
+            f"¿Aplicar este cambio de stock?\n\n{propuesta.resumen()}\n\n"
             "Si no lo aprobás, no se modifica nada.",
             Aprobacion,
         )
 
     @servidor.tool(title="Confirmar cambio", annotations=CONFIRMACION)
     def confirmar_cambio(
-        token: Annotated[str, Field(description="El token exacto que devolvió proponer_ajuste_stock.")],
+        token: Annotated[str, Field(description="El token exacto que devolvió proponer_ajuste_stock o proponer_remito.")],
         aprobacion: Annotated[ElicitationResult[Aprobacion], Resolve(pedir_aprobacion)],
     ) -> dict[str, Any]:
-        """Paso 2 de 2. Aplica el ajuste propuesto y lo registra. Usalo SOLO si el usuario aprobó el
+        """Paso 2 de 2. Aplica el ajuste o el remito propuesto y lo registra. Usalo SOLO si el usuario aprobó el
         resumen de forma explícita en la conversación. Si el cliente lo soporta, el servidor además le
         muestra al usuario un cuadro de confirmación y solo aplica el cambio si lo acepta. El token
         sirve una sola vez."""
@@ -249,7 +272,8 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
         if via is None:
             cambios.descartar(token)
             raise ToolError(MENSAJE_RECHAZO)
-        return {**_ejecutar(cambios.confirmar_cambio, token), "aprobacion": via}
+        # Va primero para que quede en la auditoría aunque el resultado se recorte.
+        return {"aprobacion": via, **_ejecutar(cambios.confirmar_cambio, token)}
 
     return servidor
 
