@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS pedido_items (
     PRIMARY KEY (pedido_id, sku)
 );
 
--- Cada ajuste confirmado deja una fila acá. token_hash es único: el mismo token
+-- Cada ajuste confirmado deja una fila acá, y un remito una por renglón (con
+-- token_hash = 'hash:renglón'). token_hash es único: el mismo token
 -- no puede aplicarse dos veces aunque se pierda el estado en memoria.
 CREATE TABLE IF NOT EXISTS movimientos_stock (
     id              INTEGER PRIMARY KEY,

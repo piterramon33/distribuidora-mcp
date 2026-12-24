@@ -18,23 +18,25 @@ An [MCP](https://modelcontextprotocol.io) server for a **fictional food distribu
 | `pedidos_por_estado(estado, limite)` | read | Orders in a given status, newest first. `limite` between 1 and 100, default 20. |
 | `ventas_por_periodo(desde, hasta)` | read | Sales grouped by product between two dates (366 days max). |
 | `proponer_ajuste_stock(sku, cantidad, motivo)` | write, step 1 | Computes the change and returns a summary plus a token valid for 5 minutes. **Does not change stock or orders**: the only thing it writes is its audit row. |
-| `confirmar_cambio(token)` | write, step 2 | Applies the proposed adjustment and records it. If the client supports it, the user sees a confirmation dialog first. Each token works once. |
+| `proponer_remito(numero, renglones)` | write, step 1 | The same for a delivery note (*remito*) with several products: 1 to 20 lines, each with `sku` and `cantidad`, and a single token for all of them. Warns if that number was already recorded with this tool; it does not detect one entered as a single adjustment with a different reason. |
+| `confirmar_cambio(token)` | write, step 2 | Applies the proposed adjustment or delivery note and records it. If the client supports it, the user sees a confirmation dialog first. Each token works once. |
 
 Order statuses are `pendiente` (pending), `confirmado` (confirmed), `en_preparacion` (being prepared), `enviado` (shipped), `entregado` (delivered) and `cancelado` (cancelled). Sales count every status except `pendiente` and `cancelado`.
 
 The quantity suggested by `productos_a_reponer` brings available units up to twice the minimum stock. It is a simple rule: it ignores how fast a product sells and any purchases already on the way.
 
-`cantidad` is a delta: `+200` records incoming goods and `-15` records a write-off. Zero is rejected, and so is any adjustment that would take stock below zero.
+`cantidad` is a delta: `+200` records incoming goods and `-15` records a write-off. Zero is rejected, and so is any adjustment that would take stock below zero. On a delivery note, quantities are always positive and a product cannot appear twice.
 
 ## Security
 
-- **Read-only by default.** Writes are enabled only with `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactly that. Any other value, or the variable unset, keeps the server read-only, and both write tools refuse the call with a message explaining how to enable them.
+- **Read-only by default.** Writes are enabled only with `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactly that. Any other value, or the variable unset, keeps the server read-only, and all three write tools refuse the call with a message explaining how to enable them.
 - **Two-step confirmation.**
-  - `proponer_ajuste_stock` touches no business table: the proposal lives in memory, and the token is stored only as a SHA-256 hash. The only thing it leaves in the database is its audit row.
+  - `proponer_ajuste_stock` and `proponer_remito` touch no business table: the proposal lives in memory, and the token is stored only as a SHA-256 hash. The only thing they leave in the database is their audit row.
   - If the client supports [elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation), `confirmar_cambio` asks the user for approval in a dialog that shows the summary. If the person declines, cancels or leaves the box unticked, nothing is applied and the token is voided.
   - Each token is good for one attempt: applied, declined, expired or conflicting, it never works again.
   - If stock changed since the proposal, nothing is applied and you must propose again.
   - The stock update and the `movimientos_stock` row are written in the same transaction.
+  - A delivery note is applied in full or not at all: if one line fails, none is recorded.
 - **Every call is audited.** The `auditoria` table stores the tool, parameters, result, success flag and UTC timestamp. That includes failed calls: validation errors, read-only refusals, expired tokens, arguments of the wrong type and unknown tools. The token is never stored, neither in the parameters nor in the result. For applied changes, the `aprobacion` field in the result says whether the person approved in the dialog (`cuadro_de_confirmacion`) or the client does not support it and the token was enough (`solo_token`).
 - **No free-form SQL.** Every query is fixed and parameterised, with a `LIMIT`. Read tools use an SQLite connection opened in `ro` mode with `PRAGMA query_only`, so they cannot write even by mistake.
 - **Input validation:** real `YYYY-MM-DD` dates, ordered periods, allowed statuses, SKU format, non-zero integer quantities, limits between 1 and 100, and `%` and `_` escaped in searches.
@@ -160,7 +162,7 @@ To check that it is registered, run this. Inside Claude Code, `/mcp` shows the c
 claude mcp list
 ```
 
-## 6 questions to try
+## 7 questions to try
 
 The server works in any language. These are the Spanish prompts with a translation:
 
@@ -173,6 +175,7 @@ The server works in any language. These are the Spanish prompts with a translati
    - It applies it only if you say yes. If your client supports elicitation, you also see the confirmation dialog.
    - Asking the same thing in read-only mode shows the refusal.
 6. "¿Qué tengo que reponer esta semana y cuánto conviene comprar de cada cosa?" (What do I need to restock this week, and how much of each should I buy?)
+7. "Llegó el remito 4513: 200 paquetes de polenta, 50 de café molido y 100 de crema de leche. Cargalo." (Delivery note 4513 arrived: 200 packs of polenta, 50 of ground coffee and 100 of cream. Add it to stock.) This one also needs writes enabled: a single approval covers all three products.
 
 ## Inspect the audit log
 
@@ -185,7 +188,7 @@ uv run python -c "import sqlite3; c = sqlite3.connect('datos/distribuidora.db');
 ```
 distribuidora-mcp/
 ├── src/distribuidora_mcp/
-│   ├── server.py         # MCPServer: registers the 7 tools and audits every call
+│   ├── server.py         # MCPServer: registers the 8 tools and audits every call
 │   ├── consultas.py      # read tools (read-only connection)
 │   ├── cambios.py        # propose/confirm, in-memory tokens
 │   ├── validacion.py     # rules for every input
@@ -204,7 +207,7 @@ distribuidora-mcp/
 - **Transport:** stdio. All logging goes to stderr, because stdout carries the protocol. A test launches the server as a subprocess, the same way Claude does, to check this.
 - **Tokens:** they live in memory, so pending tokens stop working if the server restarts. That is acceptable, since they expire after 5 minutes anyway.
 - **Elicitation:** requested through the SDK's `Resolve(...)`, which works with both earlier protocol versions and 2026-07-28. The tests cover both. In the newer version the confirmation takes two rounds, so it leaves two rows in `auditoria`: one `PENDIENTE` (pending) and the outcome.
-- **Extra guard against double application:** the `token_hash` column of `movimientos_stock` is `UNIQUE`, so the same token can never be applied twice.
+- **Extra guard against double application:** the `token_hash` column of `movimientos_stock` is `UNIQUE`, so the same token can never be applied twice. On a delivery note, each line stores the token hash followed by its number (`hash:1`, `hash:2`).
 - **Amounts:** stored in cents (`INTEGER`) and shown in Argentine pesos.
 
 ## License
