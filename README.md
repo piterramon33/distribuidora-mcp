@@ -8,6 +8,10 @@ Servidor [MCP](https://modelcontextprotocol.io) para una **distribuidora de alim
 
 > Todos los datos son inventados: productos genéricos sin marcas, comercios imaginarios y pedidos generados al azar con semilla fija.
 
+![Demo en tres pantallas: se propone un remito de tres productos, el servidor pide la confirmación con el resumen de los cambios y, una vez aprobado, el stock queda actualizado](docs/demo-remito.gif)
+
+*Corrida real del servidor con los datos de ejemplo, manejada por un cliente de prueba ([`scripts/generar_demo.py`](scripts/generar_demo.py)), que también manda la aprobación. En Claude, el modelo elige las herramientas, el cuadro lo dibuja la aplicación y lo contesta la persona.*
+
 ## Qué puede hacer
 
 | Herramienta | Tipo | Qué hace |
@@ -195,7 +199,10 @@ distribuidora-mcp/
 │   ├── config.py         # variables de entorno
 │   ├── datos_ejemplo.py  # generador de datos inventados
 │   └── schema.sql
-├── scripts/crear_base_ejemplo.py
+├── scripts/
+│   ├── crear_base_ejemplo.py
+│   └── generar_demo.py   # genera docs/demo-remito.gif
+├── docs/demo-remito.gif
 └── tests/                # pytest: cada herramienta, vencimiento del token, elicitation, modo solo lectura y stdio
 ```
 

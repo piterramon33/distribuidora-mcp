@@ -8,6 +8,10 @@ An [MCP](https://modelcontextprotocol.io) server for a **fictional food distribu
 
 > All data is made up: generic unbranded products, imaginary shops, and randomly generated orders from a fixed seed. Tool names, parameters and messages are in Spanish because the fictional business is Argentine.
 
+![Three-screen demo: a delivery note with three products is proposed, the server asks for confirmation showing a summary of the changes and, once approved, stock is updated](docs/demo-remito.gif)
+
+*A real run of the server on the sample data, driven by a test client ([`scripts/generar_demo.py`](scripts/generar_demo.py)) that also sends the approval; on-screen text is in Spanish. The three screens are propose, confirm and result. In Claude, the model picks the tools, the app draws the dialog and the person answers it.*
+
 ## Tools
 
 | Tool | Kind | What it does |
@@ -197,7 +201,10 @@ distribuidora-mcp/
 │   ├── config.py         # environment variables
 │   ├── datos_ejemplo.py  # fake data generator
 │   └── schema.sql
-├── scripts/crear_base_ejemplo.py
+├── scripts/
+│   ├── crear_base_ejemplo.py
+│   └── generar_demo.py   # generates docs/demo-remito.gif
+├── docs/demo-remito.gif
 └── tests/                # pytest: every tool, token expiry, elicitation, read-only mode and stdio
 ```
 
