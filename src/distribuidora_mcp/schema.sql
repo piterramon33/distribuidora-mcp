@@ -35,8 +35,9 @@ CREATE TABLE IF NOT EXISTS pedido_items (
 );
 
 -- Cada ajuste confirmado deja una fila acá, y un remito una por renglón (con
--- token_hash = 'hash:renglón'). token_hash es único: el mismo token
--- no puede aplicarse dos veces aunque se pierda el estado en memoria.
+-- token_hash = 'hash:renglón'). Una reversión guarda 'deshace:id', con el id del
+-- movimiento que revierte. token_hash es único: ni el mismo token puede aplicarse
+-- dos veces ni un movimiento deshacerse dos veces, aunque se pierda el estado en memoria.
 CREATE TABLE IF NOT EXISTS movimientos_stock (
     id              INTEGER PRIMARY KEY,
     sku             TEXT NOT NULL REFERENCES productos(sku),

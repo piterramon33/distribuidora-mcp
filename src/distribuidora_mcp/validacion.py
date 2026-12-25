@@ -25,6 +25,7 @@ MAX_DIAS_PERIODO = 366
 MAX_CANTIDAD_AJUSTE = 100_000
 # Con 20 renglones el resultado de confirmar entra entero en una fila de auditoría.
 MAX_RENGLONES_REMITO = 20
+MAX_ID = 2**63 - 1  # el entero más grande que acepta SQLite
 
 _PATRON_SKU = re.compile(r"^[A-Z0-9][A-Z0-9-]{2,19}$")
 _PATRON_FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -135,6 +136,12 @@ def renglones_remito(valor: Any) -> list[tuple[str, int]]:
         vistos.add(codigo)
         renglones.append((codigo, cantidad))
     return renglones
+
+
+def movimiento_id(valor: Any) -> int:
+    if not _es_entero(valor) or not 1 <= valor <= MAX_ID:
+        raise ErrorValidacion("El número de movimiento tiene que ser un entero mayor que 0.")
+    return valor
 
 
 def motivo(valor: Any) -> str:
