@@ -269,3 +269,130 @@ def test_avisa_si_el_remito_ya_se_habia_cargado(cambios: Cambios) -> None:
 def test_remito_en_modo_solo_lectura(ruta_db: Path) -> None:
     with pytest.raises(EscrituraDeshabilitada):
         Cambios(ruta_db, escritura_habilitada=False).proponer_remito("4512", REMITO)
+
+
+# --------------------------------------------------------------------- deshacer
+def _aplicar(cambios: Cambios, propuesta: dict) -> dict:
+    return cambios.confirmar_cambio(propuesta["token"])
+
+
+def _ajustar(cambios: Cambios, sku: str, cantidad: int, motivo: str = "Ingreso remito 4512") -> int:
+    return _aplicar(cambios, cambios.proponer_ajuste_stock(sku, cantidad, motivo))["movimiento_id"]
+
+
+def test_proponer_deshacer_no_escribe_y_muestra_que_se_revierte(cambios: Cambios, ruta_db: Path) -> None:
+    movimiento = _ajustar(cambios, "ALM-001", 30)
+    antes = _volcado(ruta_db)
+    resultado = cambios.proponer_deshacer(movimiento)
+    assert _volcado(ruta_db) == antes
+    assert resultado["aplicado"] is False
+    for esperado in ("DESHACER", "2026-06-30", "Ingreso remito 4512", f"Movimiento {movimiento},", "450 → 420"):
+        assert esperado in resultado["resumen"]
+
+
+@pytest.mark.parametrize("cantidad", [30, -30])
+def test_deshacer_agrega_el_movimiento_contrario(cambios: Cambios, ruta_db: Path, cantidad: int) -> None:
+    movimiento = _ajustar(cambios, "ALM-001", cantidad)
+    original = _movimientos(ruta_db)
+    resultado = _aplicar(cambios, cambios.proponer_deshacer(movimiento))
+
+    assert (resultado["aplicado"], resultado["deshecho"]) == (True, True)
+    assert _stock(ruta_db, "ALM-001") == 420
+    # El original queda tal cual: se agrega una fila, no se borra ni se edita nada.
+    assert _movimientos(ruta_db) == [
+        *original,
+        ("ALM-001", -cantidad, 420 + cantidad, 420,
+         f"Deshace el movimiento {movimiento}: Ingreso remito 4512", f"deshace:{movimiento}")]
+
+
+def test_deshacer_parte_del_stock_de_ahora(cambios: Cambios, ruta_db: Path) -> None:
+    movimiento = _ajustar(cambios, "ALM-001", 30)  # 420 -> 450
+    _ajustar(cambios, "ALM-001", -100, "Despacho a sucursal")  # 450 -> 350
+    _aplicar(cambios, cambios.proponer_deshacer(movimiento))
+    assert _stock(ruta_db, "ALM-001") == 320  # no vuelve a 420: el despacho sigue valiendo
+
+
+def test_no_se_deshace_si_el_stock_quedaria_negativo(cambios: Cambios, ruta_db: Path) -> None:
+    movimiento = _ajustar(cambios, "ALM-012", 200)  # 0 -> 200
+    _ajustar(cambios, "ALM-012", -50, "Despacho a sucursal")
+    with pytest.raises(ConflictoDeStock, match=r"ALM-012 \(hay 150 y habría que restar 200\)"):
+        cambios.proponer_deshacer(movimiento)
+    assert _stock(ruta_db, "ALM-012") == 150
+    assert cambios.pendientes() == 0
+
+
+def test_no_se_deshace_dos_veces(cambios: Cambios, ruta_db: Path) -> None:
+    movimiento = _ajustar(cambios, "ALM-001", 30)
+    _aplicar(cambios, cambios.proponer_deshacer(movimiento))
+    with pytest.raises(ConflictoDeStock, match="ya se deshizo el 2026-06-30"):
+        cambios.proponer_deshacer(movimiento)
+    assert _stock(ruta_db, "ALM-001") == 420
+
+
+def test_dos_propuestas_para_deshacer_lo_mismo(cambios: Cambios, ruta_db: Path) -> None:
+    movimiento = _ajustar(cambios, "ALM-001", 30)
+    primera, segunda = cambios.proponer_deshacer(movimiento), cambios.proponer_deshacer(movimiento)
+    _aplicar(cambios, primera)
+    _ajustar(cambios, "ALM-001", 30)  # el stock vuelve a coincidir con el de la segunda propuesta
+    with pytest.raises(ConflictoDeStock, match="ya se deshizo"):
+        _aplicar(cambios, segunda)
+    assert _stock(ruta_db, "ALM-001") == 450
+
+
+def test_una_reversion_no_se_deshace(cambios: Cambios) -> None:
+    movimiento = _ajustar(cambios, "ALM-001", 30)
+    [reversion] = _aplicar(cambios, cambios.proponer_deshacer(movimiento))["renglones"]
+    with pytest.raises(ErrorValidacion, match="ya es una reversión"):
+        cambios.proponer_deshacer(reversion["movimiento_id"])
+
+
+def test_deshacer_un_renglon_deshace_el_remito_entero(cambios: Cambios, ruta_db: Path) -> None:
+    _ajustar(cambios, "CON-001", 5, "Ajuste que no es del remito")
+    remito = _aplicar(cambios, cambios.proponer_remito("4512", REMITO))
+    propuesta = cambios.proponer_deshacer(remito["renglones"][1]["movimiento_id"])
+    assert [r["sku"] for r in propuesta["renglones"]] == ["ALM-012", "CON-001", "ALM-001"]
+    _aplicar(cambios, propuesta)
+
+    assert _stocks(ruta_db) == {**STOCK_INICIAL, "CON-001": 885}
+    for renglon in remito["renglones"]:
+        with pytest.raises(ConflictoDeStock, match="ya se deshizo"):
+            cambios.proponer_deshacer(renglon["movimiento_id"])
+
+
+def test_si_un_renglon_quedaria_negativo_no_se_deshace_el_remito(cambios: Cambios, ruta_db: Path) -> None:
+    remito = _aplicar(cambios, cambios.proponer_remito("4512", REMITO))
+    _ajustar(cambios, "ALM-012", -1, "Paquete roto")
+    with pytest.raises(ConflictoDeStock, match="ALM-012"):
+        cambios.proponer_deshacer(remito["renglones"][2]["movimiento_id"])
+    assert _stocks(ruta_db) == {"ALM-012": 199, "CON-001": 900, "ALM-001": 450}
+
+
+def test_un_remito_deshecho_se_puede_volver_a_cargar_sin_aviso(cambios: Cambios) -> None:
+    remito = _aplicar(cambios, cambios.proponer_remito("4512", REMITO))
+    _aplicar(cambios, cambios.proponer_deshacer(remito["renglones"][0]["movimiento_id"]))
+    assert cambios.proponer_remito("4512", REMITO)["aviso"] is None
+
+
+def test_si_cambio_el_stock_desde_la_propuesta_no_se_deshace(cambios: Cambios, ruta_db: Path) -> None:
+    movimiento = _ajustar(cambios, "ALM-001", 30)
+    propuesta = cambios.proponer_deshacer(movimiento)
+    _ajustar(cambios, "ALM-001", -5, "Paquetes rotos")
+    with pytest.raises(ConflictoDeStock, match="cambió desde la propuesta"):
+        _aplicar(cambios, propuesta)
+    assert _stock(ruta_db, "ALM-001") == 445
+
+
+def test_deshacer_un_movimiento_que_no_existe(cambios: Cambios) -> None:
+    with pytest.raises(NoEncontrado, match="No existe el movimiento 999"):
+        cambios.proponer_deshacer(999)
+
+
+@pytest.mark.parametrize("valor", [0, -1, True, "1", 1.0, None, 2**63])
+def test_deshacer_valida_el_numero(cambios: Cambios, valor: object) -> None:
+    with pytest.raises(ErrorValidacion):
+        cambios.proponer_deshacer(valor)
+
+
+def test_deshacer_en_modo_solo_lectura(ruta_db: Path) -> None:
+    with pytest.raises(EscrituraDeshabilitada):
+        Cambios(ruta_db, escritura_habilitada=False).proponer_deshacer(1)

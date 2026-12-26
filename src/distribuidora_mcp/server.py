@@ -109,7 +109,8 @@ def _instrucciones(escritura: bool) -> str:
         "Datos de una distribuidora de alimentos FICTICIA (productos, stock y pedidos inventados). "
         f"{modo} "
         "Para modificar stock: primero proponer_ajuste_stock (un producto) o proponer_remito "
-        "(varios productos que entraron juntos), mostrale el resumen al usuario, "
+        "(varios productos que entraron juntos), o proponer_deshacer para revertir algo ya aplicado; "
+        "mostrale el resumen al usuario, "
         "y llamá a confirmar_cambio solo si el usuario lo aprueba de forma explícita en su mensaje. "
         "Si el cliente lo soporta, confirmar_cambio además le muestra al usuario un cuadro de "
         "confirmación. Nunca confirmes por tu cuenta. Importes en pesos argentinos; fechas AAAA-MM-DD."
@@ -185,7 +186,8 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
         sku: Annotated[str, Field(description="Código del producto, por ejemplo ALM-001.")],
     ) -> dict[str, Any]:
         """Stock actual de un producto: unidades en depósito, mínimo, lo comprometido en pedidos
-        que todavía no salieron (pendiente, confirmado, en_preparacion) y lo disponible."""
+        que todavía no salieron (pendiente, confirmado, en_preparacion) y lo disponible. Incluye el
+        último ajuste con su movimiento_id, que es lo que pide proponer_deshacer."""
         return _ejecutar(consultas.stock_producto, sku)
 
     @servidor.tool(title="Productos a reponer", annotations=LECTURA)
@@ -241,6 +243,19 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
         confirmar_cambio."""
         return _ejecutar(cambios.proponer_remito, numero, [r.model_dump() for r in renglones])
 
+    @servidor.tool(title="Proponer deshacer un ajuste", annotations=PROPUESTA)
+    def proponer_deshacer(
+        movimiento_id: Annotated[int, Field(description=(
+            "Número del movimiento a revertir. Lo devuelve confirmar_cambio al aplicarlo y, para el último "
+            "de cada producto, stock_producto en ultimo_ajuste."))],
+    ) -> dict[str, Any]:
+        """Paso 1 de 2. Prepara la reversión de un ajuste cargado por error SIN aplicarla: devuelve un
+        resumen y un token que vence en 5 minutos. Si el movimiento vino en un remito, revierte el remito
+        entero. No borra nada: al confirmar se agrega el movimiento contrario. Cada movimiento se puede
+        deshacer una sola vez. Mostrale el resumen completo al usuario y esperá su aprobación explícita
+        antes de llamar a confirmar_cambio."""
+        return _ejecutar(cambios.proponer_deshacer, movimiento_id)
+
     def pedir_aprobacion(token: str, ctx: Context):
         """Resolver de `confirmar_cambio`: corre antes de la herramienta.
 
@@ -261,10 +276,10 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
 
     @servidor.tool(title="Confirmar cambio", annotations=CONFIRMACION)
     def confirmar_cambio(
-        token: Annotated[str, Field(description="El token exacto que devolvió proponer_ajuste_stock o proponer_remito.")],
+        token: Annotated[str, Field(description="El token exacto que devolvió la propuesta (proponer_...).")],
         aprobacion: Annotated[ElicitationResult[Aprobacion], Resolve(pedir_aprobacion)],
     ) -> dict[str, Any]:
-        """Paso 2 de 2. Aplica el ajuste o el remito propuesto y lo registra. Usalo SOLO si el usuario aprobó el
+        """Paso 2 de 2. Aplica el cambio propuesto (ajuste, remito o reversión) y lo registra. Usalo SOLO si el usuario aprobó el
         resumen de forma explícita en la conversación. Si el cliente lo soporta, el servidor además le
         muestra al usuario un cuadro de confirmación y solo aplica el cambio si lo acepta. El token
         sirve una sola vez."""

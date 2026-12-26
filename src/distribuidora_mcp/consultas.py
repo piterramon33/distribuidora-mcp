@@ -101,7 +101,7 @@ class Consultas:
                 f"WHERE i.sku = ? AND p.estado IN ({_marcadores(len(ESTADOS_COMPROMETEN_STOCK))}) LIMIT 1",
                 (sku, *ESTADOS_COMPROMETEN_STOCK)).fetchone()[0]
             ultimo = conexion.execute(
-                "SELECT fecha, cantidad, motivo FROM movimientos_stock WHERE sku = ? "
+                "SELECT id AS movimiento_id, fecha, cantidad, motivo FROM movimientos_stock WHERE sku = ? "
                 "ORDER BY id DESC LIMIT 1", (sku,)).fetchone()
 
         stock = producto["stock"]

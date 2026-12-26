@@ -1,11 +1,16 @@
 """Ajustes de stock con doble confirmación.
 
-1. `proponer_ajuste_stock` (un producto) o `proponer_remito` (varios) validan,
-   calculan el resultado y devuelven un token. No tocan ninguna tabla del negocio:
-   la propuesta vive en memoria y el token se guarda solo como hash.
+1. `proponer_ajuste_stock` (un producto), `proponer_remito` (varios) o
+   `proponer_deshacer` (revierte uno ya aplicado) validan, calculan el resultado y
+   devuelven un token. No tocan ninguna tabla del negocio: la propuesta vive en
+   memoria y el token se guarda solo como hash.
 2. `confirmar_cambio` consume el token (una sola vez) y aplica el cambio en una
    transacción que también registra los movimientos. Un remito se aplica entero o
    no se aplica.
+
+Deshacer no borra ni edita nada: agrega un movimiento de signo contrario. Ese
+movimiento guarda `deshace:<id>` en `token_hash`, que es UNIQUE, así que la propia
+base impide deshacer dos veces lo mismo.
 
 Límite de diseño: el token garantiza que lo que se confirma es exactamente lo que
 se propuso y que vence a los 5 minutos, pero no prueba que un humano aprobó. Si el
@@ -22,7 +27,7 @@ import hashlib
 import secrets
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -31,13 +36,18 @@ from distribuidora_mcp import validacion as v
 from distribuidora_mcp.auditoria import Reloj, ahora_utc
 from distribuidora_mcp.config import TTL_TOKEN_SEGUNDOS, VALOR_ESCRITURA_HABILITADA, VAR_ESCRITURA
 from distribuidora_mcp.db import conexion_escritura, conexion_lectura
-from distribuidora_mcp.errores import ConflictoDeStock, ErrorToken, EscrituraDeshabilitada, NoEncontrado
+from distribuidora_mcp.errores import (
+    ConflictoDeStock, ErrorToken, ErrorValidacion, EscrituraDeshabilitada, NoEncontrado,
+)
 
 MENSAJE_SOLO_LECTURA = (
     "El servidor está en modo solo lectura: no se pueden proponer ni confirmar cambios. "
     f"Para habilitar la escritura, definí {VAR_ESCRITURA}={VALOR_ESCRITURA_HABILITADA} "
     "en la configuración del cliente MCP y reiniciá el servidor."
 )
+
+# Los demás token_hash empiezan con un SHA-256 en hexadecimal: no se pueden confundir.
+PREFIJO_DESHACE = "deshace:"
 
 
 def hash_token(token: str) -> str:
@@ -52,6 +62,7 @@ class Renglon:
     cantidad: int
     stock_anterior: int
     stock_resultante: int
+    deshace: int | None = None  # id del movimiento que revierte
 
     def detalle(self) -> str:
         signo = "+" if self.cantidad > 0 else ""
@@ -68,8 +79,21 @@ class Propuesta:
     vence: datetime
     remito: str | None = None  # None: ajuste de un solo producto
     aviso: str | None = None
+    fecha_original: str | None = None  # solo si deshace algo ya aplicado
+
+    @property
+    def deshace(self) -> bool:
+        return self.fecha_original is not None
+
+    def motivo_de(self, renglon: Renglon) -> str:
+        """Lo que queda escrito en el movimiento."""
+        return f"Deshace el movimiento {renglon.deshace}: {self.motivo}" if self.deshace else self.motivo
 
     def resumen(self) -> str:
+        if self.deshace:
+            return "\n".join([
+                f"DESHACER lo cargado el {self.fecha_original} con motivo: {self.motivo}",
+                *(f"- Movimiento {r.deshace}, {r.detalle()}" for r in self.renglones)])
         if self.remito is None:
             return f"Ajuste de stock de {self.renglones[0].detalle()}. Motivo: {self.motivo}"
         lineas = [f"Remito {self.remito}, {len(self.renglones)} producto(s):",
@@ -137,8 +161,11 @@ class Cambios:
         with conexion_lectura(self._ruta_db) as conexion:
             armados = self._armar_renglones(conexion, pedidos)
             previo = conexion.execute(
-                "SELECT fecha FROM movimientos_stock WHERE motivo = ? ORDER BY id DESC LIMIT 1", (motivo,)).fetchone()
+                "SELECT fecha FROM movimientos_stock m WHERE motivo = ? AND NOT EXISTS "
+                "(SELECT 1 FROM movimientos_stock d WHERE d.token_hash = ? || m.id) ORDER BY id DESC LIMIT 1",
+                (motivo, PREFIJO_DESHACE)).fetchone()
         # Avisa pero no bloquea: dos proveedores pueden usar el mismo número.
+        # Uno que se deshizo no cuenta: lo normal es volver a cargarlo bien.
         aviso = (f"ATENCIÓN: ya hay un ingreso registrado con el remito {numero} ({previo['fecha'][:10]}). "
                  "Revisá que no sea el mismo.") if previo else None
 
@@ -151,6 +178,64 @@ class Cambios:
                  "stock_actual": r.stock_anterior, "stock_resultante": r.stock_resultante}
                 for r in armados],
         }
+
+    def proponer_deshacer(self, movimiento_id: Any) -> dict[str, Any]:
+        """Revierte un ajuste ya aplicado. Si era parte de un remito, el remito entero.
+
+        Parte del stock de ahora, no del que había: entre medio pudo haber otros movimientos.
+        """
+        self._exigir_escritura()
+        movimiento_id = v.movimiento_id(movimiento_id)
+
+        with conexion_lectura(self._ruta_db) as conexion:
+            originales = self._movimientos_a_deshacer(conexion, movimiento_id)
+            self._verificar_sin_deshacer(conexion, [m["id"] for m in originales])
+            armados = self._armar_renglones(conexion, [(m["sku"], -m["cantidad"]) for m in originales])
+        renglones = tuple(replace(r, deshace=m["id"]) for r, m in zip(armados, originales, strict=True))
+        negativos = [f"{r.sku} (hay {r.stock_anterior} y habría que restar {-r.cantidad})"
+                     for r in renglones if r.stock_resultante < 0]
+        if negativos:
+            raise ConflictoDeStock(
+                f"No se puede deshacer porque el stock quedaría negativo: {', '.join(negativos)}. "
+                "Parte de esa mercadería ya salió. No se propuso nada.")
+
+        return {
+            **self._guardar(renglones, originales[0]["motivo"], fecha_original=originales[0]["fecha"][:10]),
+            "renglones": [
+                {"deshace_movimiento": r.deshace, "sku": r.sku, "nombre": r.nombre, "cantidad": r.cantidad,
+                 "stock_actual": r.stock_anterior, "stock_resultante": r.stock_resultante}
+                for r in renglones],
+        }
+
+    @staticmethod
+    def _movimientos_a_deshacer(conexion: sqlite3.Connection, movimiento_id: int) -> list[sqlite3.Row]:
+        """El movimiento pedido o, si vino en un remito, todos los de ese remito."""
+        columnas = "SELECT id, sku, cantidad, motivo, fecha, token_hash FROM movimientos_stock "
+        movimiento = conexion.execute(columnas + "WHERE id = ? LIMIT 1", (movimiento_id,)).fetchone()
+        if movimiento is None:
+            raise NoEncontrado(
+                f"No existe el movimiento {movimiento_id}. El número del último de cada producto "
+                "figura en stock_producto.")
+        clave, separador, _ = movimiento["token_hash"].partition(":")
+        if movimiento["token_hash"].startswith(PREFIJO_DESHACE):
+            raise ErrorValidacion(
+                f"El movimiento {movimiento_id} ya es una reversión y no se puede deshacer. "
+                "Si hace falta, cargá el ajuste de nuevo.")
+        if not separador:
+            return [movimiento]
+        # clave es un hash en hexadecimal: no tiene comodines de LIKE.
+        return conexion.execute(columnas + "WHERE token_hash LIKE ? ORDER BY id LIMIT ?",
+                                (f"{clave}:%", v.MAX_RENGLONES_REMITO)).fetchall()
+
+    @staticmethod
+    def _verificar_sin_deshacer(conexion: sqlite3.Connection, ids: list[int]) -> None:
+        for numero in ids:
+            previo = conexion.execute("SELECT id, fecha FROM movimientos_stock WHERE token_hash = ? LIMIT 1",
+                                      (f"{PREFIJO_DESHACE}{numero}",)).fetchone()
+            if previo is not None:
+                raise ConflictoDeStock(
+                    f"El movimiento {numero} ya se deshizo el {previo['fecha'][:10]} "
+                    f"(movimiento {previo['id']}). No se aplicó nada.")
 
     @staticmethod
     def _armar_renglones(conexion: sqlite3.Connection, pedidos: list[tuple[str, int]]) -> list[Renglon]:
@@ -169,11 +254,11 @@ class Cambios:
         return renglones
 
     def _guardar(self, renglones: tuple[Renglon, ...], motivo: str, *, remito: str | None = None,
-                 aviso: str | None = None) -> dict[str, Any]:
+                 aviso: str | None = None, fecha_original: str | None = None) -> dict[str, Any]:
         """Deja la propuesta pendiente en memoria y devuelve lo común a todas las propuestas."""
         ahora = self._reloj()
         propuesta = Propuesta(renglones=renglones, motivo=motivo, vence=ahora + self._ttl,
-                              remito=remito, aviso=aviso)
+                              remito=remito, aviso=aviso, fecha_original=fecha_original)
         token = secrets.token_urlsafe(24)
         with self._candado:
             self._descartar_vencidas(ahora)
@@ -233,21 +318,24 @@ class Cambios:
         with conexion_escritura(self._ruta_db) as conexion:
             # Primero se revisan todos los renglones y después se escribe. Si algo
             # falla en el medio, la transacción deshace todo.
+            if propuesta.deshace:
+                self._verificar_sin_deshacer(conexion, [r.deshace for r in propuesta.renglones])
             self._verificar_stock(conexion, propuesta)
             movimientos = [
-                self._aplicar_renglon(conexion, renglon, propuesta.motivo, fecha,
-                                      clave if propuesta.remito is None else f"{clave}:{numero}")
+                self._aplicar_renglon(conexion, renglon, propuesta.motivo_de(renglon), fecha,
+                                      self._marca(propuesta, renglon, clave, numero))
                 for numero, renglon in enumerate(propuesta.renglones, start=1)]
 
-        if propuesta.remito is not None:
+        if propuesta.remito is not None or propuesta.deshace:
             return {
                 "aplicado": True,
-                "remito": propuesta.remito,
+                **({"deshecho": True} if propuesta.deshace else {"remito": propuesta.remito}),
                 "fecha": fecha,
                 "renglones": [
-                    {"sku": r.sku, "cantidad": r.cantidad,
-                     "stock_anterior": r.stock_anterior, "stock_nuevo": r.stock_resultante}
-                    for r in propuesta.renglones],
+                    {"movimiento_id": movimiento, "sku": r.sku, "cantidad": r.cantidad,
+                     "stock_anterior": r.stock_anterior, "stock_nuevo": r.stock_resultante,
+                     **({"deshace_movimiento": r.deshace} if propuesta.deshace else {})}
+                    for movimiento, r in zip(movimientos, propuesta.renglones, strict=True)],
             }
         [renglon] = propuesta.renglones
         return {
@@ -259,6 +347,13 @@ class Cambios:
             "stock_nuevo": renglon.stock_resultante,
             "fecha": fecha,
         }
+
+    @staticmethod
+    def _marca(propuesta: Propuesta, renglon: Renglon, clave: str, numero: int) -> str:
+        """El token_hash del movimiento: único, así nada se aplica (ni se deshace) dos veces."""
+        if propuesta.deshace:
+            return f"{PREFIJO_DESHACE}{renglon.deshace}"
+        return clave if propuesta.remito is None else f"{clave}:{numero}"
 
     @staticmethod
     def _verificar_stock(conexion: sqlite3.Connection, propuesta: Propuesta) -> None:

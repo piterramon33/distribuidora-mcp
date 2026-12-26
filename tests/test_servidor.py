@@ -24,7 +24,7 @@ RAIZ = Path(__file__).resolve().parents[1]
 HERRAMIENTAS = {
     "buscar_producto", "stock_producto", "pedidos_por_estado",
     "ventas_por_periodo", "productos_a_reponer", "proponer_ajuste_stock",
-    "proponer_remito", "confirmar_cambio",
+    "proponer_remito", "proponer_deshacer", "confirmar_cambio",
 }
 
 
@@ -72,7 +72,7 @@ def con_escritura(ruta_db: Path, reloj: RelojFalso) -> ServidorAuditado:
 
 
 # ---------------------------------------------------------------- descubrimiento
-def test_expone_las_ocho_herramientas_con_sus_anotaciones(solo_lectura: ServidorAuditado) -> None:
+def test_expone_las_nueve_herramientas_con_sus_anotaciones(solo_lectura: ServidorAuditado) -> None:
     async def _listar():
         async with Client(solo_lectura) as cliente:
             return (await cliente.list_tools()).tools
@@ -82,7 +82,7 @@ def test_expone_las_ocho_herramientas_con_sus_anotaciones(solo_lectura: Servidor
     for nombre in ("buscar_producto", "stock_producto", "productos_a_reponer", "pedidos_por_estado",
                    "ventas_por_periodo"):
         assert herramientas[nombre].annotations.read_only_hint is True
-    for nombre in ("proponer_ajuste_stock", "proponer_remito"):
+    for nombre in ("proponer_ajuste_stock", "proponer_remito", "proponer_deshacer"):
         assert herramientas[nombre].annotations.read_only_hint is False
         assert herramientas[nombre].annotations.destructive_hint is False
         assert "aprobación explícita" in herramientas[nombre].description
@@ -191,6 +191,34 @@ def test_un_remito_del_tamano_maximo_entra_entero_en_la_auditoria(
     llamar(con_escritura, "confirmar_cambio", token=token)
     guardado = json.loads(auditoria(ruta_db)[-1]["resultado"])  # si estuviera recortado no sería JSON
     assert guardado["aprobacion"] == "solo_token"
+    assert [r["sku"] for r in guardado["renglones"]] == skus
+
+
+def test_deshacer_con_el_numero_que_da_stock_producto(con_escritura: ServidorAuditado, ruta_db: Path) -> None:
+    ajuste = datos(llamar(con_escritura, "proponer_ajuste_stock", sku="CON-001", cantidad=20, motivo="Cargado por error"))
+    aplicado = datos(llamar(con_escritura, "confirmar_cambio", token=ajuste["token"]))
+    ultimo = datos(llamar(con_escritura, "stock_producto", sku="CON-001"))["ultimo_ajuste"]
+    assert ultimo["movimiento_id"] == aplicado["movimiento_id"]
+
+    propuesta = datos(llamar(con_escritura, "proponer_deshacer", movimiento_id=ultimo["movimiento_id"]))
+    assert stock(ruta_db, "CON-001") == 900  # proponer no cambia nada
+    assert datos(llamar(con_escritura, "confirmar_cambio", token=propuesta["token"]))["deshecho"] is True
+    assert stock(ruta_db, "CON-001") == 880
+    assert "ya se deshizo" in error(llamar(con_escritura, "proponer_deshacer", movimiento_id=ultimo["movimiento_id"]))
+    assert not any(propuesta["token"] in (f["parametros"] + f["resultado"]) for f in auditoria(ruta_db))
+
+
+def test_deshacer_un_remito_del_tamano_maximo_entra_en_la_auditoria(
+    con_escritura: ServidorAuditado, ruta_db: Path,
+) -> None:
+    with sqlite3.connect(ruta_db) as conexion:
+        skus = [f[0] for f in conexion.execute("SELECT sku FROM productos ORDER BY sku LIMIT 20")]
+    token = datos(llamar(con_escritura, "proponer_remito", numero="0001-00004512",
+                         renglones=[{"sku": s, "cantidad": 100_000} for s in skus]))["token"]
+    remito = datos(llamar(con_escritura, "confirmar_cambio", token=token))
+    propuesta = datos(llamar(con_escritura, "proponer_deshacer", movimiento_id=remito["renglones"][0]["movimiento_id"]))
+    llamar(con_escritura, "confirmar_cambio", token=propuesta["token"])
+    guardado = json.loads(auditoria(ruta_db)[-1]["resultado"])  # si estuviera recortado no sería JSON
     assert [r["sku"] for r in guardado["renglones"]] == skus
 
 

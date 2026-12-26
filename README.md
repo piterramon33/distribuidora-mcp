@@ -23,7 +23,8 @@ Servidor [MCP](https://modelcontextprotocol.io) para una **distribuidora de alim
 | `ventas_por_periodo(desde, hasta)` | lectura | Ventas agrupadas por producto entre dos fechas (máximo 366 días). |
 | `proponer_ajuste_stock(sku, cantidad, motivo)` | escritura, paso 1 | Calcula el cambio y devuelve un resumen y un token válido por 5 minutos. **No modifica stock ni pedidos**: lo único que escribe es su fila de auditoría. |
 | `proponer_remito(numero, renglones)` | escritura, paso 1 | Lo mismo para un remito con varios productos: entre 1 y 20 renglones con `sku` y `cantidad`, y un solo token para todos. Avisa si ese número ya se cargó con esta herramienta; no detecta uno cargado como ajuste suelto con otro motivo. |
-| `confirmar_cambio(token)` | escritura, paso 2 | Aplica el ajuste o el remito propuesto y lo registra. Si el cliente lo soporta, antes le muestra al usuario un cuadro de confirmación. El token sirve una sola vez. |
+| `proponer_deshacer(movimiento_id)` | escritura, paso 1 | Lo mismo para revertir un ajuste cargado por error. Si vino en un remito, revierte el remito entero. |
+| `confirmar_cambio(token)` | escritura, paso 2 | Aplica el cambio propuesto (ajuste, remito o reversión) y lo registra. Si el cliente lo soporta, antes le muestra al usuario un cuadro de confirmación. El token sirve una sola vez. |
 
 Los estados de pedido son `pendiente`, `confirmado`, `en_preparacion`, `enviado`, `entregado` y `cancelado`. Para las ventas cuentan todos menos `pendiente` y `cancelado`.
 
@@ -31,16 +32,18 @@ La cantidad sugerida de `productos_a_reponer` lleva el disponible al doble del s
 
 `cantidad` es una diferencia: `+200` registra un ingreso de mercadería y `-15` una baja. Se rechazan el 0 y cualquier ajuste que deje el stock por debajo de cero. En un remito las cantidades son siempre positivas y no se puede repetir un producto.
 
+Deshacer no borra nada: agrega el movimiento contrario, a partir del stock de ese momento. Cada movimiento se deshace una sola vez, una reversión no se puede deshacer, y se rechaza si algún stock quedaría negativo. El `movimiento_id` lo devuelve `confirmar_cambio`, y `stock_producto` muestra el del último ajuste de cada producto. No hay una herramienta que liste los movimientos anteriores.
+
 ## Seguridad
 
-- **Solo lectura por defecto.** La escritura se habilita únicamente con `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactamente así. Cualquier otro valor, o la variable sin definir, deja el servidor en solo lectura, y las tres herramientas de escritura rechazan la llamada con un mensaje que explica cómo habilitarla.
+- **Solo lectura por defecto.** La escritura se habilita únicamente con `DISTRIBUIDORA_PERMITIR_ESCRITURA=si`, exactamente así. Cualquier otro valor, o la variable sin definir, deja el servidor en solo lectura, y las cuatro herramientas de escritura rechazan la llamada con un mensaje que explica cómo habilitarla.
 - **Doble confirmación.**
-  - `proponer_ajuste_stock` y `proponer_remito` no tocan ninguna tabla del negocio: la propuesta queda en memoria y el token se guarda solo como hash SHA-256. Lo único que dejan en la base es su fila de auditoría.
+  - `proponer_ajuste_stock`, `proponer_remito` y `proponer_deshacer` no tocan ninguna tabla del negocio: la propuesta queda en memoria y el token se guarda solo como hash SHA-256. Lo único que dejan en la base es su fila de auditoría.
   - Si el cliente soporta [elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation), `confirmar_cambio` le pide la aprobación al usuario con un cuadro que muestra el resumen. Si la persona rechaza, cancela o no marca la casilla, no se aplica nada y el token se anula.
   - Cada token sirve para un solo intento: aplicado, rechazado, vencido o en conflicto, no vuelve a servir.
   - Si el stock cambió desde la propuesta, no se aplica nada y hay que proponer de nuevo.
   - El cambio de stock y el registro en `movimientos_stock` se hacen en la misma transacción.
-  - Un remito se aplica entero o no se aplica: si falla un renglón, no se carga ninguno.
+  - Un remito se aplica entero o no se aplica: si falla un renglón, no se carga ninguno. Lo mismo al deshacerlo.
 - **Auditoría de cada llamada.** La tabla `auditoria` guarda herramienta, parámetros, resultado, si salió bien y fecha en UTC. Incluye las llamadas que fallan: validación, modo solo lectura, token vencido, argumentos de tipo incorrecto y herramientas inexistentes. El token nunca se guarda, ni en los parámetros ni en el resultado. En los cambios aplicados, el campo `aprobacion` del resultado dice si la persona aprobó en el cuadro (`cuadro_de_confirmacion`) o si el cliente no lo soporta y alcanzó con el token (`solo_token`).
 - **Nada de SQL libre.** Todas las consultas son fijas y parametrizadas, con `LIMIT`. Las herramientas de lectura usan una conexión de SQLite abierta en modo `ro` y con `PRAGMA query_only`, así que no pueden escribir aunque quisieran.
 - **Validación de entradas:** fechas `AAAA-MM-DD` reales, períodos ordenados, estados permitidos, SKU con formato, cantidades enteras distintas de cero, límites entre 1 y 100, y `%` y `_` escapados en las búsquedas.
@@ -166,7 +169,7 @@ Para verificar que quedó registrado, corré esto. Dentro de Claude Code, `/mcp`
 claude mcp list
 ```
 
-## 7 preguntas para probarlo
+## 8 preguntas para probarlo
 
 1. "¿Qué productos lácteos tenemos y cuáles están por debajo del stock mínimo?"
 2. "¿Cuánto aceite de girasol queda disponible, descontando lo comprometido en pedidos?"
@@ -178,6 +181,7 @@ claude mcp list
    - Si en modo solo lectura hacés la misma pregunta, vas a ver el rechazo.
 6. "¿Qué tengo que reponer esta semana y cuánto conviene comprar de cada cosa?"
 7. "Llegó el remito 4513: 200 paquetes de polenta, 50 de café molido y 100 de crema de leche. Cargalo." También necesita la escritura habilitada: se aprueba una sola vez para los tres productos.
+8. "Cargué mal el último ajuste de la polenta, deshacelo." También con la escritura habilitada, después de haber cargado alguno. Si ese ajuste vino en un remito, el resumen muestra todos los productos que se van a revertir.
 
 ## Revisar la auditoría
 
@@ -190,7 +194,7 @@ uv run python -c "import sqlite3; c = sqlite3.connect('datos/distribuidora.db');
 ```
 distribuidora-mcp/
 ├── src/distribuidora_mcp/
-│   ├── server.py         # MCPServer: registra las 8 herramientas y audita cada llamada
+│   ├── server.py         # MCPServer: registra las 9 herramientas y audita cada llamada
 │   ├── consultas.py      # herramientas de lectura (conexión de solo lectura)
 │   ├── cambios.py        # proponer/confirmar, tokens en memoria
 │   ├── validacion.py     # reglas de todas las entradas
@@ -212,7 +216,7 @@ distribuidora-mcp/
 - **Transporte:** stdio. Todo el logging va a stderr, porque stdout es el canal del protocolo. Un test levanta el servidor como subproceso, igual que lo hace Claude, para comprobarlo.
 - **Tokens:** viven en memoria, así que si el servidor se reinicia los tokens pendientes dejan de valer, cosa aceptable porque igual vencen en 5 minutos.
 - **Elicitation:** se pide con un `Resolve(...)` del SDK, que funciona tanto con las versiones anteriores del protocolo como con la 2026-07-28. Los tests cubren las dos. En la versión nueva la confirmación va en dos rondas, así que deja dos filas en `auditoria`: una `PENDIENTE` y la del resultado.
-- **Protección extra contra doble aplicación:** la columna `token_hash` de `movimientos_stock` es `UNIQUE`, así que el mismo token no puede aplicarse dos veces. En un remito, cada renglón guarda el hash del token seguido de su número (`hash:1`, `hash:2`).
+- **Protección extra contra doble aplicación:** la columna `token_hash` de `movimientos_stock` es `UNIQUE`, así que el mismo token no puede aplicarse dos veces. En un remito, cada renglón guarda el hash del token seguido de su número (`hash:1`, `hash:2`). Una reversión guarda `deshace:` y el id del movimiento original, así que la base tampoco deja deshacer dos veces lo mismo.
 - **Importes:** se guardan en centavos (`INTEGER`) y se muestran en pesos.
 
 ## Licencia

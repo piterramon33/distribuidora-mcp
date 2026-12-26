@@ -204,3 +204,21 @@ def test_rechazar_el_remito_no_aplica_ningun_renglon(servidor: ServidorAuditado,
     assert "no aprobó" in error(llamar(servidor, modo, usuario, "confirmar_cambio", token=token))
     assert (stock(ruta_db, "ALM-012"), stock(ruta_db, SKU)) == (0, 880)
     assert "ya usado" in error(llamar(servidor, modo, usuario, "confirmar_cambio", token=token))
+
+
+# --------------------------------------------------------------------- deshacer
+@pytest.mark.parametrize("accion, final", [("accept", 880), ("decline", 900)])
+def test_el_cuadro_muestra_que_se_va_a_deshacer(
+    servidor: ServidorAuditado, modo: str, ruta_db: Path, accion: str, final: int,
+) -> None:
+    aprobar = Usuario("accept", {"aplicar": True})
+    aplicado = datos(llamar(servidor, modo, aprobar, "confirmar_cambio", token=proponer(servidor, modo, aprobar)))
+
+    usuario = Usuario(accion, {"aplicar": True} if accion == "accept" else None)
+    propuesta = datos(llamar(servidor, modo, usuario, "proponer_deshacer", movimiento_id=aplicado["movimiento_id"]))
+    assert usuario.preguntas == []
+    llamar(servidor, modo, usuario, "confirmar_cambio", token=propuesta["token"])
+    [pregunta] = usuario.preguntas
+    for esperado in ("DESHACER", "Ingreso remito 4512", f"Movimiento {aplicado['movimiento_id']}", "900 → 880"):
+        assert esperado in pregunta
+    assert stock(ruta_db, SKU) == final
