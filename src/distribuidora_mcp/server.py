@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from distribuidora_mcp import validacion as v
 from distribuidora_mcp.auditoria import Auditoria, Reloj, ahora_utc
 from distribuidora_mcp.cambios import Cambios
-from distribuidora_mcp.config import TTL_TOKEN_SEGUNDOS, Config, cargar_config
+from distribuidora_mcp.config import TTL_TOKEN_SEGUNDOS, VAR_EXIGIR_CUADRO, Config, cargar_config
 from distribuidora_mcp.consultas import Consultas
 from distribuidora_mcp.db import BaseNoEncontrada, verificar_base
 from distribuidora_mcp.errores import ErrorDeNegocio
@@ -53,6 +53,11 @@ CONFIRMACION = ToolAnnotations(read_only_hint=False, destructive_hint=True, idem
 MENSAJE_RECHAZO = (
     "El usuario no aprobó el cambio en el cuadro de confirmación. No se aplicó nada y el token "
     "quedó anulado. No lo vuelvas a intentar salvo que el usuario lo pida."
+)
+MENSAJE_FALTA_CUADRO = (
+    "Este servidor solo aplica cambios aprobados en el cuadro de confirmación, y este cliente no lo "
+    "puede mostrar. No se aplicó nada y el token quedó anulado. No lo vuelvas a intentar: avisale al "
+    f"usuario. Lo exige la variable {VAR_EXIGIR_CUADRO}, que solo debería cambiar él."
 )
 SIN_ELICITATION = "cliente_sin_elicitation"
 
@@ -101,10 +106,15 @@ def _via_de_aprobacion(respuesta: ElicitationResult[Aprobacion]) -> str | None:
     return None  # aceptó el formulario sin marcar la casilla
 
 
-def _instrucciones(escritura: bool) -> str:
+def _instrucciones(escritura: bool, exigir_cuadro: bool) -> str:
     modo = ("ESCRITURA HABILITADA: se pueden ajustar stocks con doble confirmación."
             if escritura else
             "MODO SOLO LECTURA: las herramientas de ajuste de stock van a rechazar la llamada.")
+    cuadro = ("confirmar_cambio además le muestra al usuario un cuadro de confirmación, que en este servidor "
+              "es obligatorio: si el cliente no lo puede mostrar, el cambio se rechaza. "
+              if exigir_cuadro else
+              "Si el cliente lo soporta, confirmar_cambio además le muestra al usuario un cuadro de "
+              "confirmación. ")
     return (
         "Datos de una distribuidora de alimentos FICTICIA (productos, stock y pedidos inventados). "
         f"{modo} "
@@ -112,8 +122,8 @@ def _instrucciones(escritura: bool) -> str:
         "(varios productos que entraron juntos), o proponer_deshacer para revertir algo ya aplicado; "
         "mostrale el resumen al usuario, "
         "y llamá a confirmar_cambio solo si el usuario lo aprueba de forma explícita en su mensaje. "
-        "Si el cliente lo soporta, confirmar_cambio además le muestra al usuario un cuadro de "
-        "confirmación. Nunca confirmes por tu cuenta. Importes en pesos argentinos; fechas AAAA-MM-DD."
+        f"{cuadro}"
+        "Nunca confirmes por tu cuenta. Importes en pesos argentinos; fechas AAAA-MM-DD."
     )
 
 
@@ -169,7 +179,7 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
                       ttl_segundos=config.ttl_token_segundos, reloj=reloj)
     servidor = ServidorAuditado(
         "distribuidora",
-        instructions=_instrucciones(config.escritura_habilitada),
+        instructions=_instrucciones(config.escritura_habilitada, config.exigir_cuadro),
         auditoria=Auditoria(config.ruta_db, reloj=reloj),
     )
 
@@ -261,8 +271,8 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
 
         Valida el token sin consumirlo y, si el cliente soporta elicitation, le
         pide la aprobación al usuario con el resumen del cambio. Si no la soporta,
-        devuelve un marcador y se sigue con el flujo de siempre (token + permiso
-        del cliente). Puede correr más de una vez por llamada (en el protocolo
+        devuelve un marcador y confirmar_cambio decide: sigue con el flujo de
+        siempre (token + permiso del cliente) o, con `exigir_cuadro`, rechaza. Puede correr más de una vez por llamada (en el protocolo
         2026-07-28 la elicitation va en varias rondas), por eso no consume nada.
         """
         propuesta = _ejecutar(cambios.ver_propuesta, token)
@@ -287,6 +297,9 @@ def crear_servidor(config: Config | None = None, *, reloj: Reloj = ahora_utc) ->
         if via is None:
             cambios.descartar(token)
             raise ToolError(MENSAJE_RECHAZO)
+        if config.exigir_cuadro and via != APROBADO_EN_CUADRO:
+            cambios.descartar(token)
+            raise ToolError(MENSAJE_FALTA_CUADRO)
         # Va primero para que quede en la auditoría aunque el resultado se recorte.
         return {"aprobacion": via, **_ejecutar(cambios.confirmar_cambio, token)}
 
@@ -304,6 +317,8 @@ def main() -> None:
         raise SystemExit(1) from None
 
     modo = "escritura habilitada" if config.escritura_habilitada else "solo lectura"
+    if config.exigir_cuadro:
+        modo += ", cuadro de confirmación obligatorio"
     logger.info("Distribuidora MCP: base %s, %s, token de %ss", config.ruta_db, modo, TTL_TOKEN_SEGUNDOS)
     crear_servidor(config).run()
 

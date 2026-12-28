@@ -40,6 +40,7 @@ Deshacer no borra nada: agrega el movimiento contrario, a partir del stock de es
 - **Doble confirmación.**
   - `proponer_ajuste_stock`, `proponer_remito` y `proponer_deshacer` no tocan ninguna tabla del negocio: la propuesta queda en memoria y el token se guarda solo como hash SHA-256. Lo único que dejan en la base es su fila de auditoría.
   - Si el cliente soporta [elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation), `confirmar_cambio` le pide la aprobación al usuario con un cuadro que muestra el resumen. Si la persona rechaza, cancela o no marca la casilla, no se aplica nada y el token se anula.
+  - Con `DISTRIBUIDORA_EXIGIR_CUADRO=si`, ese cuadro es obligatorio: si el cliente no lo puede mostrar, `confirmar_cambio` rechaza el cambio. Viene desactivado, porque con él no se puede modificar el stock desde un cliente sin elicitation.
   - Cada token sirve para un solo intento: aplicado, rechazado, vencido o en conflicto, no vuelve a servir.
   - Si el stock cambió desde la propuesta, no se aplica nada y hay que proponer de nuevo.
   - El cambio de stock y el registro en `movimientos_stock` se hacen en la misma transacción.
@@ -48,7 +49,7 @@ Deshacer no borra nada: agrega el movimiento contrario, a partir del stock de es
 - **Nada de SQL libre.** Todas las consultas son fijas y parametrizadas, con `LIMIT`. Las herramientas de lectura usan una conexión de SQLite abierta en modo `ro` y con `PRAGMA query_only`, así que no pueden escribir aunque quisieran.
 - **Validación de entradas:** fechas `AAAA-MM-DD` reales, períodos ordenados, estados permitidos, SKU con formato, cantidades enteras distintas de cero, límites entre 1 y 100, y `%` y `_` escapados en las búsquedas.
 
-**Límite honesto:** un servidor MCP no puede comprobar que un humano aprobó un cambio. El token garantiza que lo que se confirma es exactamente lo que se propuso y que vence a los 5 minutos. El cuadro de confirmación saca al modelo del medio, pero lo muestra y lo contesta el cliente: uno que responda solo lo saltearía. Si el cliente no soporta elicitation, la aprobación humana depende de otras tres cosas:
+**Límite honesto:** un servidor MCP no puede comprobar que un humano aprobó un cambio. El token garantiza que lo que se confirma es exactamente lo que se propuso y que vence a los 5 minutos. El cuadro de confirmación saca al modelo del medio, pero lo muestra y lo contesta el cliente: uno que responda solo lo saltearía, incluso con el cuadro obligatorio. Si el cliente no soporta elicitation y el cuadro no es obligatorio, la aprobación humana depende de otras tres cosas:
 
 - el cliente, porque Claude Desktop y Claude Code piden permiso antes de ejecutar cada herramienta;
 - la descripción de la herramienta, que le indica al modelo que pregunte;
@@ -106,6 +107,7 @@ En la configuración de los clientes, usá entonces `C:\\ruta\\a\\distribuidora-
 |---|---|---|
 | `DISTRIBUIDORA_DB` | `datos\distribuidora.db` dentro del repo | Ruta de la base SQLite. |
 | `DISTRIBUIDORA_PERMITIR_ESCRITURA` | sin definir, o sea solo lectura | Con el valor exacto `si` se habilitan los ajustes de stock. |
+| `DISTRIBUIDORA_EXIGIR_CUADRO` | sin definir, o sea opcional | Con `si`, solo se aplican los cambios aprobados en el cuadro de confirmación. Se desactiva con `no` o vacía; cualquier otro valor la deja activada, para que un error de tipeo no quite la protección. |
 
 ## Registrar el servidor en Claude Desktop
 
