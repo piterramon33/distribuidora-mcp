@@ -40,6 +40,7 @@ Undoing deletes nothing: it adds the opposite movement, starting from the stock 
 - **Two-step confirmation.**
   - `proponer_ajuste_stock`, `proponer_remito` and `proponer_deshacer` touch no business table: the proposal lives in memory, and the token is stored only as a SHA-256 hash. The only thing they leave in the database is their audit row.
   - If the client supports [elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation), `confirmar_cambio` asks the user for approval in a dialog that shows the summary. If the person declines, cancels or leaves the box unticked, nothing is applied and the token is voided.
+  - With `DISTRIBUIDORA_EXIGIR_CUADRO=si`, that dialog is mandatory: if the client cannot show it, `confirmar_cambio` refuses the change. It is off by default, because with it on, stock cannot be changed from a client without elicitation.
   - Each token is good for one attempt: applied, declined, expired or conflicting, it never works again.
   - If stock changed since the proposal, nothing is applied and you must propose again.
   - The stock update and the `movimientos_stock` row are written in the same transaction.
@@ -48,7 +49,7 @@ Undoing deletes nothing: it adds the opposite movement, starting from the stock 
 - **No free-form SQL.** Every query is fixed and parameterised, with a `LIMIT`. Read tools use an SQLite connection opened in `ro` mode with `PRAGMA query_only`, so they cannot write even by mistake.
 - **Input validation:** real `YYYY-MM-DD` dates, ordered periods, allowed statuses, SKU format, non-zero integer quantities, limits between 1 and 100, and `%` and `_` escaped in searches.
 
-**An honest limit:** an MCP server cannot prove that a human approved a change. The token guarantees that what gets confirmed is exactly what was proposed, and that it expires after 5 minutes. The confirmation dialog takes the model out of the loop, but the client is what shows and answers it: one that answers on its own would bypass it. If the client does not support elicitation, human approval depends on three other things:
+**An honest limit:** an MCP server cannot prove that a human approved a change. The token guarantees that what gets confirmed is exactly what was proposed, and that it expires after 5 minutes. The confirmation dialog takes the model out of the loop, but the client is what shows and answers it: one that answers on its own would bypass it, even when the dialog is mandatory. If the client does not support elicitation and the dialog is not mandatory, human approval depends on three other things:
 
 - the client, since Claude Desktop and Claude Code ask for permission before running each tool;
 - the tool description, which tells the model to ask the user;
@@ -106,6 +107,7 @@ In the client configuration, use `C:\\path\\to\\distribuidora-mcp\\.venv\\Script
 |---|---|---|
 | `DISTRIBUIDORA_DB` | `datos\distribuidora.db` inside the repo | Path to the SQLite database. |
 | `DISTRIBUIDORA_PERMITIR_ESCRITURA` | unset, meaning read-only | The exact value `si` enables stock adjustments. |
+| `DISTRIBUIDORA_EXIGIR_CUADRO` | unset, meaning optional | With `si`, only changes approved in the confirmation dialog are applied. `no` or empty turns it off; any other value leaves it on, so a typo cannot remove the protection. |
 
 ## Register the server in Claude Desktop
 

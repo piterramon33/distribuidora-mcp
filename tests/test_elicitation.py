@@ -178,6 +178,57 @@ def test_el_modelo_no_ve_ni_puede_completar_la_aprobacion(
     assert stock(ruta_db, SKU) == 880
 
 
+# ------------------------------------------------------------ cuadro obligatorio
+@pytest.fixture
+def estricto(ruta_db: Path, reloj: RelojFalso) -> ServidorAuditado:
+    return crear_servidor(Config(ruta_db=ruta_db, escritura_habilitada=True, exigir_cuadro=True), reloj=reloj)
+
+
+def test_con_cuadro_obligatorio_no_alcanza_con_el_token(
+    estricto: ServidorAuditado, modo: str, ruta_db: Path,
+) -> None:
+    usuario = Usuario("accept", {"aplicar": True})
+    token = proponer(estricto, modo, usuario)
+    mensaje = error(llamar(estricto, modo, None, "confirmar_cambio", token=token))
+    assert "DISTRIBUIDORA_EXIGIR_CUADRO" in mensaje
+    assert "no aprobó" not in mensaje  # la persona no rechazó nada: el cliente no pudo preguntarle
+    assert stock(ruta_db, SKU) == 880
+
+    ultima = auditoria(ruta_db)[-1]
+    assert (ultima["herramienta"], ultima["ok"]) == ("confirmar_cambio", 0)
+    assert token not in ultima["parametros"] + ultima["resultado"]
+
+    # El intento gastó el token: tampoco sirve después desde un cliente con cuadro.
+    assert "ya usado" in error(llamar(estricto, modo, usuario, "confirmar_cambio", token=token))
+    assert stock(ruta_db, SKU) == 880
+
+
+@pytest.mark.parametrize("accion, final", [("accept", 900), ("decline", 880)])
+def test_con_cuadro_obligatorio_decide_la_persona(
+    estricto: ServidorAuditado, modo: str, ruta_db: Path, accion: str, final: int,
+) -> None:
+    usuario = Usuario(accion, {"aplicar": True} if accion == "accept" else None)
+    respuesta = llamar(estricto, modo, usuario, "confirmar_cambio", token=proponer(estricto, modo, usuario))
+    assert len(usuario.preguntas) == 1
+    if accion == "accept":
+        assert datos(respuesta)["aprobacion"] == "cuadro_de_confirmacion"
+    else:
+        assert "no aprobó" in error(respuesta)
+    assert stock(ruta_db, SKU) == final
+
+
+def test_cuadro_obligatorio_no_habilita_la_escritura(modo: str, ruta_db: Path) -> None:
+    solo_lectura = crear_servidor(Config(ruta_db=ruta_db, exigir_cuadro=True))
+    assert "solo lectura" in error(llamar(solo_lectura, modo, None, "confirmar_cambio", token="x" * 32))
+
+
+def test_las_instrucciones_avisan_que_el_cuadro_es_obligatorio(
+    servidor: ServidorAuditado, estricto: ServidorAuditado,
+) -> None:
+    assert "obligatorio" in estricto.instructions
+    assert "obligatorio" not in servidor.instructions
+
+
 # ---------------------------------------------------------------------- remitos
 RENGLONES = [{"sku": "ALM-012", "cantidad": 200}, {"sku": SKU, "cantidad": 20}]
 
